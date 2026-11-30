@@ -33,7 +33,7 @@ export function useBackgroundMonitor() {
           setReadError("");
           return;
         }
-        const status = await readMarketResponse<BackgroundMonitorStatus>(response, "无法读取异动监控策略状态。");
+        const status = await readMarketResponse<BackgroundMonitorStatus>(response, "无法读取异动上涨监控策略状态。");
         if (request.signal.aborted) return;
         if (!updating.current) {
           setMode("local");
@@ -42,7 +42,7 @@ export function useBackgroundMonitor() {
         }
       } catch (error) {
         if (!request.signal.aborted && !updating.current) {
-          setReadError(error instanceof Error ? error.message : "无法读取异动监控策略状态。");
+          setReadError(error instanceof Error ? error.message : "无法读取异动上涨监控策略状态。");
         }
       }
       if (!request.signal.aborted) timer = setTimeout(poll, 4000);
@@ -74,7 +74,7 @@ export function useBackgroundMonitor() {
   async function save(rule: UpdateRule) {
     if (updating.current) return;
     setSaveError("");
-    const message = "无法保存异动监控策略设置。";
+    const message = "无法保存异动上涨监控策略设置。";
     try {
       await update("PUT", rule, message);
     } catch (error) {

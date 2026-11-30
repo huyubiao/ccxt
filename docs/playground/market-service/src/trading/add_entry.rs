@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use super::{
-    binance_execution, execution_uncertain, mark_price, minimum_order_amount, order_amount,
+    binance_execution, execution_uncertain, mark_price, minimum_order_amount,
     order_id, order_record, place_market, position_rows, position_value, readable, typed, Account,
-    BinanceusdmCore, Execution, OrderIntent, OrderSize, RoundIncrease, RoundOrder, Trade,
+    BinanceusdmCore, Execution, OrderIntent, RoundIncrease, RoundOrder, Trade,
     TradeResult, Trader, ENTRY_RECOVERY_GRACE_MS, LIMIT_EXIT,
 };
 use crate::now_ms;
@@ -95,14 +95,7 @@ impl Trader {
             return Err("找不到这笔交易的币安合约。".into());
         }
         let mark = mark_price(&mut core, &trade.symbol).await?;
-        let amount = match intent.size {
-            OrderSize::Notional(notional) => {
-                order_amount(&core, &trade.unified_symbol, &market, notional, mark)?
-            }
-            OrderSize::ExchangeMinimum => {
-                minimum_order_amount(&market, mark, account.settings.max_notional)?
-            }
-        };
+        let amount = minimum_order_amount(&market, mark, account.settings.max_notional)?;
         self.refresh_pending_exits(&mut core, &mut trade).await;
         check_increase_orders(&mut core, &trade).await?;
         let positions = position_rows(&mut core, &trade.symbol).await?;
@@ -434,11 +427,10 @@ mod tests {
             strategy_name: "Market Spike".into(),
             symbol: "BTCUSDT".into(),
             side: Side::Long,
-            size: OrderSize::ExchangeMinimum,
             leverage: 1,
             stop_loss_percent: 1.0,
             take_profit_percent: 1.0,
-            limit_exit_percent: Some(0.75),
+            limit_exit_percent: 0.75,
             max_hold_seconds: 300,
             note: "".into(),
         };
@@ -450,14 +442,14 @@ mod tests {
             .submit_guarded(
                 intent.clone(),
                 revision,
-                Some(round("BTCUSDT:1:1000")),
+                round("BTCUSDT:1:1000"),
                 guard,
             )
             .await
             .unwrap();
         assert_eq!(result["orders"].as_array().unwrap().len(), 1);
         assert!(trader
-            .submit_guarded(intent, revision, Some(round("BTCUSDT:1:2000")), guard)
+            .submit_guarded(intent, revision, round("BTCUSDT:1:2000"), guard)
             .await
             .unwrap_err()
             .contains("同一轮"));

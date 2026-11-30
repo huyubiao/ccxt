@@ -66,17 +66,6 @@ export type TradingStatus = {
   trades: Trade[];
 };
 
-export type TestOrderRequest = {
-  symbol: string;
-  accountRevision: string;
-  direction: TradeSide;
-  notional: number;
-  leverage: number;
-  stopLossPercent: number;
-  takeProfitPercent: number;
-  holdMinutes: number;
-};
-
 export type TradingLoginMode = Exclude<TradingMode, "off">;
 
 export type PositionAction =

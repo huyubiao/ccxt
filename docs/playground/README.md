@@ -418,13 +418,13 @@ by the mean of up to 180 preceding full trading days. The server caches a valid
 multiple until the next UTC day.
 
 Use the price monitor embedded in the market page to watch all listed Binance
-USDT perpetual contracts. **账号设置**, **异动监控策略**, **告警记录**,
-**测试策略**, and **下单记录** start collapsed and each remembers its last
+USDT perpetual contracts. **账号设置**, **异动上涨监控策略**, **告警记录**,
+and **下单记录** start collapsed and each remembers its last
 expanded or collapsed state in the same browser. Monitoring starts off by default.
 Confirm the prompt after switching the strategy on or off. Turning it off
 closes the price stream and cancels pending checks.
 On Windows, run `start-playground.cmd` and open the local market page. Use
-**异动监控策略 → 启用策略** to start or stop monitoring. The Rust backend
+**异动上涨监控策略 → 启用策略** to start or stop monitoring. The Rust backend
 saves that choice and monitors with the same rule after the webpage or browser
 closes, as long as the launcher is running. When you reopen the page, it shows
 the saved state. A later launch also reads the saved rule. On the public
@@ -433,38 +433,28 @@ Playground, keep the market page open for browser-based monitoring.
 The **交易策略 → 运行状态** panel polls the Rust health endpoint and shows its
 last successful response. The monitor shows **运行中 · 后台** after the worker
 reports a fresh quote for a monitored contract. To configure automatic orders,
-open **异动监控策略 → 自动下单**. The test strategy runs on manual request. If the
+open **异动上涨监控策略 → 自动下单**. If the
 web page loses contact with Rust, it reports the backend strategy status as
 unknown until it can read it again.
 
-Set the window in whole seconds (10 to 300, default 30)
-and enable upward alerts, downward alerts, or both, with separate thresholds.
-New rules start with both directions selected at 5%.
-Both thresholds range from 2% through 100%, inclusive. Previously saved
-thresholds and windows outside their bounds are adjusted when the settings
-are read.
-The short window is used to detect the first trigger. An upward trigger compares
-with the lowest price in that window, and a downward trigger with the highest.
-If both directions qualify on a sample, the monitor considers the direction of
-the latest price change first. Existing signed thresholds keep their direction.
+Set the window in whole seconds (10 to 300, default 30) and the upward
+threshold (2% to 100%, default 5%). A rule that previously monitored only
+downward moves uses the default upward threshold. The first trigger compares
+the latest price with the lowest price in the short window.
 The local monitor uses the exchange's event timestamps. In browser mode, the
-monitor samples the latest received price once per second. A rule triggers
-when its signed percentage threshold is reached or exceeded.
-The first price trigger fixes the original reference price and direction for
-that symbol. The observation period starts when the first alert is confirmed.
-The observation duration is
-configurable in whole minutes and defaults to 15. The separate upward and
-downward observation steps both default to 3%. Levels compound from the
-original reference using the step for the first trigger's direction. With a
+monitor samples the latest received price once per second.
+The first price trigger fixes the original reference price for that symbol.
+The observation period starts when the first alert is confirmed and defaults
+to 15 minutes. Levels compound from the original reference using the
+observation period's upward step, which defaults to 3%. With a
 reference of 100, an initial threshold of 5%, and an observation step of 3%, the
 upward levels are 105, 106.09, and 109.2727. Bands already crossed at the first
 trigger count as reached. A sample can cross multiple new bands and reports the
 highest one. Each upgrade restarts the full observation period from the price
 triggering it. For a 15-minute period, a first alert confirmed at 10:00 and an upgrade
 at 10:10 move the deadline to 10:25.
-An upward series ends when price reaches or drops below the original reference,
-and a downward series ends when it reaches or rises above it. On return or
-expiry, the current sample starts a new short window for both directions.
+A series ends when price reaches or drops below the original reference or the
+observation period expires. The current sample starts a new short window.
 
 Price triggers appear in **告警记录**. The first trigger in each series
 enters the turnover check queue. The configured window's Binance USDT
@@ -476,9 +466,7 @@ nearest limit when leaving the field or saving the settings.
 The first alert reports the level of its initial price trigger. The monitor
 checks for upgrades using quotes from the observation period. A failed or
 interrupted turnover check returns the symbol to short-window monitoring.
-A retracement on the same side of the reference keeps
-the round open, even when it would qualify as a short-window trigger in the
-opposite direction. The baseline
+A retracement above the original reference keeps the round open. The baseline
 is the median quote turnover of 60 complete one-minute candles before the
 window starts, scaled to its duration. The page shows the latest 100 price
 triggers and their check results, including queued, unsuccessful, and
@@ -500,7 +488,7 @@ on the local market page. Paste the group robot Webhook and, if signing is
 enabled, its signing secret. Click **保存并启用**, then **发送测试消息** to check
 delivery. On the local settings page, enter up to 500 characters of custom text
 or leave the test message field blank to send the default. Then click
-**异动监控策略 → 开启钉钉通知** to send confirmed alerts
+**异动上涨监控策略 → 开启钉钉通知** to send confirmed alerts
 from the monitor. Notifications start off by default.
 **停止钉钉通知** stops sending while alerts continue to appear on the page.
 Use **暂停推送** or **恢复推送** for the server-wide robot setting.
@@ -525,10 +513,10 @@ all-account long/short ratio and top-trader position ratio at the trigger time.
 Failed or rate-limited deliveries retry at most twice. The worker retains 30 days
 of history on disk.
 
-### 下单执行与测试策略
+### 自动下单与持仓管理
 
-策略产出一个 `OrderIntent`（下单意图：合约、方向、
-USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选限价平仓偏移、最长持仓时间），交给
+策略按交易所最小下单量生成 `OrderIntent`，其中包含合约、方向、
+杠杆、止损、止盈、限价平仓偏移和最长持仓时间。下单意图交给
 `market-service/src/trading.rs` 里的统一执行层处理：
 
 1. 检查风控上限，设置杠杆，市价开仓。
@@ -540,11 +528,11 @@ USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选�
    - 保护单已触发且只成交了一部分时，撤销限价平仓单并市价平掉剩余仓位。
    - 持仓到期时，撤销未完成的限价单，再对剩余仓位市价平仓。
 
-本地异动监控每轮首次确认告警后评估开仓，后续升级告警记录独立评分。走势评估使用触发后 5 秒的聚合成交，主动成交使用完整告警区间。三项基础满分 100 分，成交额作为额外加分。
+本地异动上涨监控每轮首次确认告警后评估开仓，后续升级告警记录独立评分。走势评估使用触发后 5 秒的聚合成交，主动成交使用完整告警区间。
 
 - **走势评估 35 分**。门槛价使用本条告警的实际触发价，参考价使用本条告警记录里的参考价。
-  从触发后的下一毫秒开始观察 5 秒，上涨看最低成交价，下跌看最高成交价，并结合最后一笔成交价按以下顺序判定，取符合条件的最高档。
-  - **突破后站稳，35 分**。上涨时全程不低于门槛价；下跌时全程不高于门槛价。
+  从触发后的下一毫秒开始观察 5 秒，结合最低成交价和最后一笔成交价按以下顺序判定，取符合条件的最高档。
+  - **突破后站稳，35 分**。全程不低于门槛价。
   - **回吐后收复，30 分**。中途退回门槛另一侧，最后一笔重新回到门槛或突破侧。
   - **回吐未失守，20 分**。最后一笔退回门槛内，但仍保留至少四分之三的突破幅度。
   - **回吐一半，15 分**。最后一笔保留至少一半、不到四分之三的突破幅度。
@@ -552,39 +540,48 @@ USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选�
   - **失守，0 分**。最后一笔回到或越过参考价，跳过下单。恰好等于参考价也计 0 分。
   四分之三界线为 `参考价 + (门槛价 - 参考价) × 3/4`，一半界线为 `(门槛价 + 参考价) / 2`，等于界线归入较高档。
   例如上涨参考价为 100、门槛价为 110，最后一笔在 107.5 至 110 之间得 20 分，在 105 至 107.5 之间得 15 分，
-  在 100 至 105 之间得 5 分；各区间包含下界但不含上界，100 本身计 0 分。下跌时按相反方向比较。
+  在 100 至 105 之间得 5 分，各区间包含下界但不含上界，100 本身计 0 分。
   告警详情同时展示门槛价、参考价、最不利成交价和最后成交价，历史记录保留当时的评分。
-- **同向主动成交 + 订单簿深度 35 分**。主动成交以 USDT 成交金额计算占比，上涨取主动买入占比，下跌取主动卖出占比。
+- **同向主动成交 + 订单簿深度 30 分**。以 USDT 成交金额计算同向占比，上涨取主动买入占比，下跌取主动卖出占比。
   首次告警统计“参考价最后一次出现”到“告警触发”之间的成交。后续每次升级，统计“上一次告警”到“本次告警”之间的成交。
   跳级时以实际上一条告警为起点。完整分钟使用 K 线的成交额与主动买入金额，首尾不足一分钟的部分使用聚合成交。
-  同向占比四舍五入到两位小数，达到 55%、60%、65%、70%、75% 分别得 10、15、20、30、35 分，低于 55% 得 0 分。
+  同向占比四舍五入到两位小数，达到 51%、55%、60%、65%、70%、75% 分别得 5、10、15、20、25、30 分，低于 51% 得 0 分。
   订单簿在告警确认后立即发起请求，获取买卖两侧各最多 1000 档深度快照，逐档按价格乘数量汇总 USDT 挂单金额，实际快照时间见告警详情。
-  上涨取买盘金额除以买卖盘总金额，下跌取卖盘金额除以买卖盘总金额。
+  用同向挂单金额除以买卖盘总金额计算挂单占比，上涨取买盘，下跌取卖盘。
   挂单占比四舍五入到两位小数，达到 60%、65%、70%、75%、80% 及以上分别补充 5、10、15、20、25 分，低于 60% 得 0 分。
-  两项相加封顶 35 分。深度快照缺失、过期或无效时补充 0 分；完整区间成交不可用时跳过下单。
+  两项相加封顶 30 分。深度快照缺失、过期或无效时补充 0 分。完整区间成交不可用时跳过下单。
   告警详情展示区间起止、主动买卖金额、同向占比、深度快照时间、买卖盘档数和金额，以及两项分数。
   历史记录按其保存的原评分展示。盘口采用告警确认后请求的快照，历史成交回放需要另有对应时刻的深度数据才能补算。
-- **异动前横盘平静度 30 分**。本轮首次告警计算一次并保存，后续升级沿用首报的区间、指标和分数。历史数据不足或请求失败计 0 分，同轮沿用这一结果。
-  回看首报异动窗口开始之前的 X 小时，默认 24 小时，仅使用已结束且连续完整的 1 分钟 K 线。
-  - 整体振幅为（最高价 − 最低价）÷ 最低价 × 100%。不超过 5% 得 10 分，超过 5% 且不超过 8% 得 5 分，超过 8% 得 0 分。
-  - 前后偏移为 |后半段平均收盘价 ÷ 前半段平均收盘价 − 1| × 100%。不超过 1% 得 10 分，超过 1% 且不超过 2% 得 5 分，超过 2% 得 0 分。
-  - 最大单根振幅为各根（最高价 − 最低价）÷ 开盘价 × 100% 的最大值。不超过 1% 得 10 分，超过 1% 且不超过 2% 得 5 分，超过 2% 得 0 分。
-  各项直接按原始数值评分，界线包含等号。方向偏移取绝对值，上涨和下跌按同一标准评分。
+- **异动前行情状态 35 分**。在 **自动下单** 设置回看窗口和振幅基准，默认分别为 24 小时和 5%。回看首报异动窗口开始之前连续完整的 1 分钟 K 线。
+  - **异动前横盘**用（最高价 − 最低价）÷ 最低价计算振幅。振幅不超过基准的 1、1.1、1.2、1.35、1.6、2、3 倍时，分别得 35、30、25、20、15、10、5 分，取符合条件的最高档。
+  - **异动前上升趋势**以首根开盘价为最早价、末根收盘价为最新价，用（最新价 − 最早价）÷ 最早价计算收盘涨幅，用（最高价 − 最早价）÷ 最早价计算最高涨幅。收盘涨幅须为非负数，两项须同时符合下表门槛。
+
+    | 分数 | 收盘涨幅上限 | 最高涨幅上限 |
+    | --- | --- | --- |
+    | 35 | 振幅基准 × 0.25 | 收盘涨幅 × 1.005 |
+    | 30 | 振幅基准 × 0.35 | 收盘涨幅 × 1.01 |
+    | 25 | 振幅基准 × 0.5 | 收盘涨幅 × 1.01 |
+    | 20 | 振幅基准 × 0.7 | 收盘涨幅 × 1.015 |
+    | 15 | 振幅基准 × 1 | 收盘涨幅 × 1.035 |
+    | 10 | 振幅基准 × 1.4 | 收盘涨幅 × 1.06 |
+    | 5 | 振幅基准 × 2 | 收盘涨幅 × 1.1 |
+
+  两种算法各取满足条件的最高档，未达到任何一档计 0 分，再取两者中的较高分。同分取横盘。后续升级沿用首报的区间、类型和分数。历史行情不足或获取失败时计 0 分。告警详情和自动下单备注显示选中的类型。
 - **告警成交额额外加分，最多 20 分**。首次告警的成交额倍数严格超过 100、200、400、700、1000 倍，分别加 3、5、10、15、20 分。
   升级时使用上一次告警之后至本次触发的实际区间成交额，除以上一次告警的成交额。严格超过 5、10、20、50、100 倍，分别加 3、5、10、15、20 分。
   第一次升级的分母为首报成交额核验窗口的金额，后续分母为上一条升级区间的实际成交额。跳级按实际上一条告警比较。分母为 0 或数据不可用时加 0 分。
   取满足条件的最高一档，恰好等于门槛归入较低档。金额与区间长度一起展示，便于比较放量情况。
 
-走势评估 35 分、同向主动成交与深度 35 分、横盘平静度 30 分，基础满分 100 分，加成交额奖励最高 120 分。
-连接币安账号并开启 **自动下单** 后，总分至少 80 分的告警可触发 1 倍杠杆市价开仓，上涨做多、下跌做空。
+走势评估 35 分、同向主动成交与深度 30 分、异动前行情状态 35 分，基础满分 100 分，含成交额奖励最高 120 分。
+连接币安账号并开启 **自动下单** 后，总分至少 80 分的告警可触发 1 倍杠杆市价做多。
 市价数量按账户所在交易环境的最低名义金额、最小数量、数量步长及标记价计算，仍受单笔金额和持仓上限约束。
 在 **自动下单** 可设置新开仓的止损和止盈百分比，默认各 1%。清空输入框后，离开输入框或保存时会恢复该项默认值。
 成交后以实际开仓均价为基准，在止盈距离的 75% 处自动挂限价平多或平空，默认距离为 0.75%。止盈条件单留在更远的盈利方向，
 价格按币安合约的步长校准。挂单和保护单由后台自动处理，最长持仓 5 分钟。
 自动下单默认关闭。登录或登出后需要重新开启。
 5 秒窗口无成交或观察数据不可用时跳过下单。从该轮初次触发起超过 45 秒的信号不再开仓。
-同一轮升级的主动成交和成交额奖励按实际告警区间重新计算，横盘平静度沿用首报结果。开仓使用首次确认告警，升级评分用于观察，后续补仓需要独立的下单信号。展开 **告警记录 → 延续评分与下单** 可查看买卖占比、
-突破状态、评分和下单结果。强平估算可在 **币种深度调研** 查看。**下单记录** 展示测试策略和异动监控策略的交易。
+同一轮升级的主动成交和成交额奖励按实际告警区间重新计算。开仓使用首次确认告警，升级评分用于观察，后续补仓需要独立的下单信号。展开 **告警记录 → 延续评分与下单** 可查看买卖占比、
+突破状态、评分和下单结果。强平估算可在 **币种深度调研** 查看。已提交的交易可在 **下单记录** 查看。
 
 执行层按异动轮次、下单信号和目标交易处理补仓。策略提供累计持仓上限，每笔补仓仍受单笔金额上限约束。
 成交存入原交易，订单详情显示 **补仓**。交易继续沿用原止损、止盈和到期时间，原限价平仓单的数量继续按该挂单执行。
@@ -627,12 +624,6 @@ USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选�
 - 同方向已有策略交易、交易所仓位或未成交订单时，拒绝该方向的新单；
 - 只能在本地模式（`start-rust-markets.mjs` 启动）下单，和后台监控使用同一个服务器令牌保护。
 
-**交易策略 → 测试策略** 用来验证整条下单链路。选择合约、做多或做空，
-填写金额、杠杆、止损、止盈和持仓分钟数。
-
-新增策略时参照 `market-service/src/test_strategy.rs`：读取行情或调研指标 →
-返回一个 `OrderIntent` → 调用 `Trader::submit`。
-
 #### 本次改动的文件
 
 整体链路：页面 → Next.js 转发（带服务器令牌）→ Rust 服务 → 统一执行层 → 币安。
@@ -641,26 +632,24 @@ USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选�
 
 | 文件 | 改动 | 作用 |
 | --- | --- | --- |
-| `trading.rs` | 新增 | 统一执行与风控。读取账户模式和风控上限；`OrderIntent` 下单意图；`Trader::submit` 负责风控检查 → 设杠杆 → 市价开仓 → 挂止损/止盈条件单；`Trader::check` 每 5 秒检查触发和到期；`Trader::close` 手动平仓。使用单独的交易客户端，不和行情请求抢同一把锁 |
-| `test_strategy.rs` | 新增 | 把交易表单中的做多、做空和交易参数转成 `OrderIntent` |
+| `trading.rs` | 新增 | 统一执行与风控。读取账户模式和风控上限。自动开仓时检查风控、设杠杆、市价开仓并挂出场单。每 5 秒检查触发和到期，使用单独的交易客户端 |
 | `store.sql` | 修改 | 新增 `trade` 表，保存每笔交易及其全部订单（JSON） |
 | `store.rs` | 修改 | 新增 `save_trade`、`active_trades`、`trade`、`recent_trades` |
-| `routes.rs` | 修改 | 交易状态、账号设置、测试下单和平仓接口都需要服务器令牌 |
+| `routes.rs` | 修改 | 交易状态、账号设置和持仓管理接口需要服务器令牌 |
 | `main.rs` | 修改 | 启动时创建 `Trader`，打印下单模式，后台运行检查循环 |
 
 **前端（Next.js）**
 
 | 文件 | 改动 | 作用 |
 | --- | --- | --- |
-| `app/api/trading/route.ts`、`test-order/route.ts`、`close/route.ts` | 新增 | 转发到 Rust 服务；只接受本地模式、同源、JSON 请求 |
-| `lib/trading-request.ts` | 新增 | 下单和平仓请求的公共检查与转发 |
+| `app/api/trading/` | 新增 | 本地交易状态和持仓管理请求转发到 Rust 服务 |
+| `lib/trading-request.ts` | 新增 | 交易变更请求的公共检查与转发 |
 | `lib/trading-types.ts` | 新增 | 交易、订单、账户状态的类型定义，以及盈亏估算 |
 | `lib/market-service-proxy.ts` | 修改 | 下单相关路由加入需要令牌的白名单 |
-| `app/markets/use-trading.ts` | 新增 | 每 4 秒读取下单状态；提供下单、平仓方法 |
-| `app/markets/test-strategy.tsx` | 新增 | 「测试策略」面板：账户模式标签、余额、风控上限、下单表单和二次确认 |
+| `app/markets/use-trading.ts` | 新增 | 每 4 秒读取交易状态，支持账号和持仓管理 |
 | `app/markets/trade-records.tsx` | 新增 | 「下单记录」表格：状态、止损止盈、订单明细、盈亏、市价平仓按钮 |
 | `app/markets/binance-settings.tsx` | 新增 | 在本机账号设置中连接模拟盘或实盘 |
-| `app/markets/market-monitor.tsx` | 修改 | 交易策略区域挂上测试策略面板和下单记录 |
+| `app/markets/market-monitor.tsx` | 修改 | 交易策略区域展示监控设置和下单记录 |
 | `app/markets/markets.module.css` | 修改 | 模拟盘/实盘标签、下拉框、平仓按钮样式 |
 
 **配置与文档**：`.env.example` 增加下单相关环境变量说明；本 README 增加本节。
@@ -703,9 +692,9 @@ USDT 金额或交易所最小下单量、杠杆、止损 %、止盈 %、可选�
 
 **第 2 步：检查连接（只读，不下单）**
 
-浏览器打开 <http://127.0.0.1:3000/markets>，展开 **交易策略 → 测试策略**：
+浏览器打开 <http://127.0.0.1:3000/markets>，展开 **交易策略 → 账号设置 → 币安账号**：
 
-- 顶部显示橙色「模拟盘」标签和「可用 xxx USDT」，说明 Key 有效、连接的是模拟盘；
+- 显示「已登录 模拟盘」和可用余额时，可核对账号模式与余额。
 - 显示「余额读取失败：API-key format invalid（-2014）」等错误，说明 Key 填错或不是模拟盘 Key。
 
 也可以用命令行查看同一份状态：
@@ -716,15 +705,15 @@ curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
 
 **第 3 步：模拟盘端到端测试**
 
-选择做多或做空，核对金额、杠杆和保护参数，点击 **运行测试策略** 并在弹窗中确认。
+在模拟盘启用 **异动上涨监控策略** 和 **自动下单**，核对止损、止盈和风控设置，等待符合条件的首报告警。
 在 **交易策略 → 下单记录** 中逐项核对：
 
 | 测试项 | 操作 | 页面上应看到 | 币安模拟盘上应看到 |
 | --- | --- | --- | --- |
-| 开仓 + 挂保护单 | 运行测试策略 | 状态「持仓中」；订单：开仓·已成交、止损·已挂单、止盈·已挂单 | 「仓位」中有该合约；「条件单」中有两张止盈止损单 |
+| 开仓 + 挂保护单 | 等待自动开仓 | 状态「持仓中」，开仓成交并挂出场单 | 可查到合约仓位和出场单 |
 | 手动平仓 | 点击「市价平仓」 | 状态「已平仓 · 手动平仓」；止损、止盈·已撤销；平仓·已成交 | 仓位和条件单都消失 |
-| 止损或止盈触发 | 把止损、止盈都改为 `0.2%` 再运行，等待价格波动 | 「已平仓 · 止损触发」或「止盈触发」，另一张条件单「已撤销」 | 仓位消失，条件单清空 |
-| 持仓到期 | 持仓时间填 `1` 分钟，止损止盈填大一些（如 5%） | 约 1 分钟后「已平仓 · 持仓到期，市价平仓」 | 仓位和条件单都消失 |
+| 止损或止盈触发 | 等待价格达到保护单触发价 | 记录出场原因和成交，撤销剩余条件单 | 仓位消失，出场单清空 |
+| 持仓到期 | 等待未提前出场的仓位达到 5 分钟持仓上限 | 记录到期市价平仓 | 仓位和出场单都消失 |
 
 触发检查每 5 秒运行一次，页面每 4 秒刷新一次，状态变化最多延迟约 10 秒。
 
@@ -732,13 +721,10 @@ curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
 
 | 场景 | 预期提示 |
 | --- | --- |
-| 金额超过单笔上限（如 5000） | 下单金额超过单笔上限 |
-| 交易对不存在（如 `NOPEUSDT`） | 不是可交易的币安 USDT 永续合约 |
-| 5 倍杠杆、止损填 20% | 止损幅度必须小于 16.00%，否则可能先被强平 |
+| 交易所最小下单金额超过单笔上限 | 最小下单金额超过单笔上限 |
 | 同一合约同方向已有进行中的交易 | 已有同方向的策略交易，本次不下单 |
 | 币安上已有同方向手动仓位 | 在交易所已有同方向持仓，本次不下单 |
 | 账户为单向持仓模式 | 请在币安 USDⓈ-M 合约设置中启用双向持仓 |
-| 金额太小（低于交易所最小下单额） | 低于最小下单数量 / 最小下单金额 |
 
 **第 5 步：服务重启恢复**
 
@@ -761,8 +747,7 @@ curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
 2. 实盘 API Key 只开「合约交易」权限，**不要开提现**，并绑定 IP 白名单。
 3. 在实盘 USDⓈ-M 账户启用双向持仓。在 Playground 的 **账号设置** 登出旧账户后选「实盘」，
    填实盘 Key 和 Secret，并勾选真实资金下单确认后登录。
-4. 实盘单笔上限默认 20 USDT，建议先用最小金额测试。仓库规定实盘测试每笔不得超过 25 美元。
-5. 页面显示红色「实盘」标签，下单确认弹窗会额外提示「实盘，真实资金」。
+4. 实盘单笔上限默认 20 USDT。在启用自动下单前，在「账号设置」核对当前账号模式。
 
 On the docs deployment at `/playground`, press **Run** (or ⌘/Ctrl+Enter) to
 execute a snippet. Switch languages with the tabs and load ready-made snippets

@@ -5,11 +5,11 @@ type RustMarketRoute = "/health" | "/api/markets/contracts" | "/api/markets/aler
   "/api/markets/ticker" | "/api/markets/order-book" | "/api/markets/funding-rates" | "/api/markets/liquidations" |
   "/api/markets/volume" | "/api/markets/contract-market-caps" | "/api/markets/fundamentals" | "/api/markets/holders" |
   TradingRoute;
-export type TradingRoute = "/api/trading" | "/api/trading/account" | "/api/trading/test-order" | "/api/trading/close" |
+export type TradingRoute = "/api/trading" | "/api/trading/account" | "/api/trading/close" |
   "/api/trading/position";
 const localRoutes = new Set<RustMarketRoute>([
   "/api/markets/background-monitor", "/api/strategy-notifications",
-  "/api/trading", "/api/trading/account", "/api/trading/test-order", "/api/trading/close", "/api/trading/position",
+  "/api/trading", "/api/trading/account", "/api/trading/close", "/api/trading/position",
 ]);
 
 const loopbackAgent = new Agent();

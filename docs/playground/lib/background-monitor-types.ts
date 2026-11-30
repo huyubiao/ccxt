@@ -1,4 +1,4 @@
-import type { AlertMarketContext, AlertObservationRule, DirectionalThresholds, SpikeRecord } from "./price-alerts";
+import type { AlertMarketContext, AlertObservationRule, SpikeRecord } from "./price-alerts";
 import type { StrategyNotificationEvent } from "./strategy-notification-events";
 import type { AutoOrderRequest, AutoOrderWatch } from "./auto-order";
 import type { TradeSide } from "./trading-types";
@@ -17,6 +17,18 @@ export type ContinuationResult = {
     pricePoints: number;
     turnoverPoints: number;
     rangePercent: number | null;
+    marketState?: {
+      start: number;
+      end: number;
+      baselinePercent: number;
+      rangePercent: number;
+      trendPercent: number;
+      peakPercent: number;
+      sidewaysPoints: number;
+      trendPoints: number;
+      points: number;
+      kind: "sideways" | "uptrend";
+    } | null;
     quietness?: {
       start: number; end: number;
       rangePercent: number; driftPercent: number; maxCandlePercent: number;
@@ -41,6 +53,7 @@ export type ContinuationResult = {
       depthPoints: number;
       depthMaxPoints?: number;
       points: number;
+      maxPoints?: number;
     };
   } | {
     liquidationPoints: number;
@@ -75,9 +88,10 @@ export type BackgroundAlert = Extract<StrategyNotificationEvent, { kind: "market
   continuation?: ContinuationResult;
   breakoutObservation?: BreakoutObservation;
 };
-export type BackgroundRule = DirectionalThresholds & {
+export type BackgroundRule = {
   enabled: boolean;
   notify: boolean;
+  up: number;
   seconds: number;
   turnoverMultiple: number;
   observation: AlertObservationRule;

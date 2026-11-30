@@ -363,7 +363,7 @@ mod tests {
             "level": 2, "seconds": 30, "previous": 100, "price": 95, "change": -5, "threshold": -5,
             "volume": {"multiple": 3.25, "baseline": 120_000, "turnover": 390_000},
         });
-        let expected = "【异动监控策略】BTCUSDT 2 级告警\n2023/11/15 06:13:20（北京时间）\n30 秒窗口 · 涨跌 -5% · 阈值 -5%\n参考价 100 → 触发价 95 USDT\n成交额3.25倍(12万 -> 39万)";
+        let expected = "【异动上涨监控策略】BTCUSDT 2 级告警\n2023/11/15 06:13:20（北京时间）\n30 秒窗口 · 涨跌 -5% · 阈值 -5%\n参考价 100 → 触发价 95 USDT\n成交额3.25倍(12万 -> 39万)";
         assert_eq!(format_event(&event).unwrap().text(), expected);
 
         let mut saved_event = event;

@@ -416,7 +416,10 @@ impl Monitor {
         );
         event["kind"] = json!("market-spike");
         event["volume"] = json!(volume);
-        event["quietLookbackHours"] = json!(self.rule.continuation.lookback_hours);
+        if series_trigger_time.is_some() {
+            event["marketStateLookbackHours"] = json!(self.rule.continuation.lookback_hours);
+            event["marketStateBaselinePercent"] = json!(self.rule.continuation.max_range_percent);
+        }
         let evaluate = volume.multiple.map(|_| time);
         let can_queue = self.evaluations.len() < MAX_EVALUATIONS;
         let can_observe = self.observations.len() < MAX_BREAKOUT_OBSERVATIONS;
@@ -447,8 +450,9 @@ impl Monitor {
                 let evaluator = Arc::clone(&self.evaluator);
                 let evaluation = Evaluation {
                     id: id.clone(), round_id: round_id(symbol, movement), contract: contract.clone(), trigger_time, volume, observation,
+                    first_trigger_time: movement.first_trigger_time,
                     interval_start: movement.interval_start, entry_candidate: series_trigger_time.is_some(),
-                    side: if threshold > 0.0 { Side::Long } else { Side::Short },
+                    side: Side::Long,
                     rule: self.rule, owner: self.owner.clone(),
                 };
                 self.evaluations.spawn(async move { evaluator.evaluate(evaluation).await });
@@ -458,7 +462,7 @@ impl Monitor {
                 let alert_id = id.clone();
                 let symbol = symbol.to_owned();
                 self.observations.spawn(async move {
-                    let observed = observe_breakout(&binance, &symbol, movement, threshold > 0.0).await;
+                    let observed = observe_breakout(&binance, &symbol, movement, true).await;
                     (alert_id, observed, scoring)
                 });
             }
