@@ -9,13 +9,24 @@ use crate::binance::{number, Binance, Contract, Endpoint, TradeWindow, VOLUME_DE
 use crate::now_ms;
 use crate::store::{Result, Store};
 use crate::strategy::{Move, Rule, Volume, MARKET_SPIKE_ID, MARKET_SPIKE_NAME};
-use crate::trading::{OrderIntent, OrderSize, RoundOrder, Side, Trader};
+use crate::trading::{OrderIntent, RoundOrder, Side, Trader};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const MAX_ALERT_AGE_MS: i64 = 45_000;
 const ORDER_SCORE: u8 = 80;
+const FLOW_MAX_POINTS: u8 = 30;
 const BREAKOUT_WINDOW_MS: i64 = 5_000;
+// Points, sideways range multiplier, trend multiplier, and peak-to-trend multiplier.
+const MARKET_STATE_LEVELS: [(u8, f64, f64, f64); 7] = [
+    (35, 1.0, 0.25, 1.005),
+    (30, 1.1, 0.35, 1.01),
+    (25, 1.2, 0.5, 1.01),
+    (20, 1.35, 0.7, 1.015),
+    (15, 1.6, 1.0, 1.035),
+    (10, 2.0, 1.4, 1.06),
+    (5, 3.0, 2.0, 1.1),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -119,6 +130,7 @@ pub struct Evaluation {
     pub round_id: String,
     pub contract: Contract,
     pub trigger_time: i64,
+    pub first_trigger_time: i64,
     pub interval_start: i64,
     pub entry_candidate: bool,
     pub side: Side,
@@ -137,7 +149,7 @@ struct Score {
     turnover_points: u8,
     total: u8,
     range_percent: Option<f64>,
-    quietness: Option<Quietness>,
+    market_state: Option<MarketState>,
     turnover_bonus: TurnoverBonus,
     flow: FlowScore,
 }
@@ -166,6 +178,7 @@ struct FlowScore {
     depth_points: u8,
     depth_max_points: u8,
     points: u8,
+    max_points: u8,
 }
 
 impl FlowScore {
@@ -173,11 +186,12 @@ impl FlowScore {
         let aligned = if side == Side::Long { buy } else { total - buy };
         let aligned_percent = (aligned / total * 10_000.0).round() / 100.0;
         let active_points = match aligned_percent {
-            share if share >= 75.0 => 35,
-            share if share >= 70.0 => 30,
+            share if share >= 75.0 => FLOW_MAX_POINTS,
+            share if share >= 70.0 => 25,
             share if share >= 65.0 => 20,
             share if share >= 60.0 => 15,
             share if share >= 55.0 => 10,
+            share if share >= 51.0 => 5,
             _ => 0,
         };
         let depth_percent = depth.as_ref().map(|book| {
@@ -194,7 +208,7 @@ impl FlowScore {
         };
         Self { start, end, buy_usdt: buy, sell_usdt: total - buy, aligned_percent, active_points,
             depth, depth_percent, depth_points, depth_max_points: 25,
-            points: (active_points + depth_points).min(35) }
+            points: (active_points + depth_points).min(FLOW_MAX_POINTS), max_points: FLOW_MAX_POINTS }
     }
 }
 
@@ -270,7 +284,7 @@ fn minute_flow(rows: &[Value], start: i64, end: i64) -> Option<(f64, f64)> {
 
 impl Score {
     fn calculate(
-        quietness: Option<Quietness>,
+        market_state: Option<MarketState>,
         turnover_bonus: TurnoverBonus,
         position: BreakoutPosition,
         flow: FlowScore,
@@ -284,8 +298,8 @@ impl Score {
             BreakoutPosition::Lost => 0,
         };
         let flow_points = flow.points;
-        let price_points = quietness.as_ref().map_or(0, |quiet| quiet.points);
-        let range_percent = quietness.as_ref().map(|quiet| quiet.range_percent);
+        let price_points = market_state.as_ref().map_or(0, |state| state.points);
+        let range_percent = market_state.as_ref().map(|state| state.range_percent);
         let turnover_points = turnover_bonus.points;
         Self {
             breakout_points,
@@ -294,7 +308,7 @@ impl Score {
             turnover_points,
             total: breakout_points + flow_points + price_points + turnover_points,
             range_percent,
-            quietness,
+            market_state,
             turnover_bonus,
             flow,
         }
@@ -303,20 +317,41 @@ impl Score {
     fn allows_entry(&self, position: BreakoutPosition) -> bool {
         position != BreakoutPosition::Lost && self.total >= ORDER_SCORE
     }
+
+    fn order_note(&self) -> String {
+        let market_state = self.market_state.as_ref().map_or("异动前行情状态（数据不可用）", |state| {
+            match state.kind {
+                MarketStateKind::Sideways => "异动前横盘",
+                MarketStateKind::Uptrend => "异动前上升趋势",
+            }
+        });
+        format!(
+            "异动延续评分 {} 分（告警后走势评估 {} / 同向主动成交 + 订单簿深度 {} / 成交额加分 {} / {} {} 分）",
+            self.total, self.breakout_points, self.flow_points, self.turnover_points, market_state, self.price_points
+        )
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum MarketStateKind {
+    Sideways,
+    Uptrend,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Quietness {
+struct MarketState {
     start: i64,
     end: i64,
+    baseline_percent: f64,
     range_percent: f64,
-    drift_percent: f64,
-    max_candle_percent: f64,
-    range_points: u8,
-    drift_points: u8,
-    candle_points: u8,
+    trend_percent: f64,
+    peak_percent: f64,
+    sideways_points: u8,
+    trend_points: u8,
     points: u8,
+    kind: MarketStateKind,
 }
 
 #[derive(Debug, Serialize)]
@@ -349,23 +384,27 @@ pub struct Evaluator {
     pub trader: Arc<Trader>,
     pub stop: watch::Receiver<bool>,
     pub slots: Semaphore,
-    pub quiet_lock: tokio::sync::Mutex<()>,
+    pub market_state_lock: tokio::sync::Mutex<()>,
 }
 
 impl Evaluator {
-    async fn quietness(&self, job: &Evaluation) -> Result<Option<Quietness>> {
-        let _lock = self.quiet_lock.lock().await;
+    async fn market_state(&self, job: &Evaluation) -> Result<Option<MarketState>> {
+        let _lock = self.market_state_lock.lock().await;
         let Some(first) = self.store.round_alert(&job.round_id, None)? else { return Ok(None); };
-        if let Some(saved) = first.get("quietness") {
+        if first["time"].as_i64() != Some(job.first_trigger_time) {
+            return Ok(None);
+        }
+        if let Some(saved) = first.get("marketState") {
             return Ok(serde_json::from_value(saved.clone())?);
         }
-        let trigger = first["time"].as_i64().ok_or("Missing first trigger time")?;
         let seconds = first["seconds"].as_i64().ok_or("Missing alert window")?;
-        let hours = first["quietLookbackHours"].as_u64().unwrap_or(u64::from(job.rule.continuation.lookback_hours));
-        let quiet = tokio::time::timeout(Duration::from_secs(12),
-            historical_quietness(&self.binance, &job.contract, trigger, seconds, hours)).await.ok().flatten();
-        self.store.save_round_quietness(&job.round_id, &json!(quiet))?;
-        Ok(quiet)
+        let hours = first["marketStateLookbackHours"].as_u64().unwrap_or(u64::from(job.rule.continuation.lookback_hours));
+        let baseline = first["marketStateBaselinePercent"].as_f64().unwrap_or(job.rule.continuation.max_range_percent);
+        let state = tokio::time::timeout(Duration::from_secs(12), historical_market_state(
+            &self.binance, &job.contract, job.first_trigger_time, seconds, hours, baseline,
+        )).await.ok().flatten();
+        self.store.save_round_market_state(&job.round_id, job.first_trigger_time, &json!(state))?;
+        Ok(state)
     }
 
     async fn turnover_bonus(&self, job: &Evaluation, total: f64) -> Result<TurnoverBonus> {
@@ -420,8 +459,8 @@ impl Evaluator {
         let Some(observation) = job.observation.take() else {
             return self.store.finish_spike_evaluation(&job.id, &json!({"status":"observation-unavailable","side":job.side,"target":ORDER_SCORE}));
         };
-        let (quietness, observation, flow) = tokio::join!(
-            self.quietness(&job),
+        let (market_state, observation, flow) = tokio::join!(
+            self.market_state(&job),
             observation,
             tokio::time::timeout(Duration::from_secs(12),
                 interval_flow(&self.binance, &job.contract.id, job.interval_start, job.trigger_time + 1)),
@@ -440,7 +479,7 @@ impl Evaluator {
         self.store.save_interval_turnover(&job.round_id, job.trigger_time, total)?;
         let bonus = self.turnover_bonus(&job, total).await?;
         let score = Score::calculate(
-            quietness?, bonus, position, flow,
+            market_state?, bonus, position, flow,
         );
         let mut result = json!({"score":score,"side":job.side,"target":ORDER_SCORE});
         let status = match (
@@ -480,26 +519,18 @@ impl Evaluator {
                     strategy_name: MARKET_SPIKE_NAME.into(),
                     symbol: job.contract.id.clone(),
                     side: job.side,
-                    size: OrderSize::ExchangeMinimum,
                     leverage: 1,
                     stop_loss_percent: job.rule.continuation.stop_loss_percent,
                     take_profit_percent: job.rule.continuation.take_profit_percent,
-                    limit_exit_percent: Some(job.rule.continuation.limit_exit_percent()),
+                    limit_exit_percent: job.rule.continuation.limit_exit_percent(),
                     max_hold_seconds: 300,
-                    note: format!(
-                        "异动延续评分 {} 分（走势评估 {} / 同向主动成交 + 订单簿深度 {} / 成交额加分 {} / 异动前横盘平静度 {}）",
-                        score.total,
-                        score.breakout_points,
-                        score.flow_points,
-                        score.turnover_points,
-                        score.price_points
-                    ),
+                    note: score.order_note(),
                 };
                 match self
                     .trader
-                    .submit_guarded(intent, account_revision, Some(RoundOrder {
+                    .submit_guarded(intent, account_revision, RoundOrder {
                         round_id: &job.round_id, signal_id: &job.id, increase: None,
-                    }), guard)
+                    }, guard)
                     .await
                 {
                     Ok(trade) => {
@@ -523,9 +554,9 @@ impl Evaluator {
     }
 }
 
-async fn historical_quietness(
-    binance: &Binance, contract: &Contract, trigger: i64, seconds: i64, hours: u64,
-) -> Option<Quietness> {
+async fn historical_market_state(
+    binance: &Binance, contract: &Contract, trigger: i64, seconds: i64, hours: u64, baseline_percent: f64,
+) -> Option<MarketState> {
     let end = (trigger - seconds * 1000).div_euclid(MINUTE_MS) * MINUTE_MS;
     let duration = i64::try_from(hours).ok()?.checked_mul(HOUR_MS)?;
     let start = end.checked_sub(duration)?;
@@ -542,17 +573,15 @@ async fn historical_quietness(
         rows.extend(page);
         cursor = until;
     }
-    measure_quietness(&rows, start, end)
+    measure_market_state(&rows, start, end, baseline_percent)
 }
 
-fn measure_quietness(rows: &[Value], start: i64, end: i64) -> Option<Quietness> {
+fn measure_market_state(rows: &[Value], start: i64, end: i64, baseline_percent: f64) -> Option<MarketState> {
     if rows.len() < 2 || end - start != rows.len() as i64 * MINUTE_MS { return None; }
+    let first_price = number(&rows.first()?[1])?;
+    let last_price = number(&rows.last()?[4])?;
     let mut high = 0.0_f64;
     let mut low = f64::INFINITY;
-    let mut max_candle = 0.0_f64;
-    let mut first_sum = 0.0;
-    let mut last_sum = 0.0;
-    let half = rows.len() / 2;
     for (index, row) in rows.iter().enumerate() {
         let time = start + index as i64 * MINUTE_MS;
         if row[0].as_i64()? != time || row[6].as_i64()? != time + MINUTE_MS - 1 { return None; }
@@ -563,23 +592,24 @@ fn measure_quietness(rows: &[Value], start: i64, end: i64) -> Option<Quietness> 
         if open <= 0.0 || bar_low <= 0.0 || bar_low > open.min(close) || bar_high < open.max(close) { return None; }
         high = high.max(bar_high);
         low = low.min(bar_low);
-        max_candle = max_candle.max((bar_high - bar_low) / open * 100.0);
-        if index < half { first_sum += close; }
-        if index >= rows.len() - half { last_sum += close; }
     }
     let range_percent = (high - low) / low * 100.0;
-    let drift_percent = (last_sum / first_sum - 1.0).abs() * 100.0;
-    if !range_percent.is_finite() || !drift_percent.is_finite() || !max_candle.is_finite() { return None; }
-    let points = |value: f64, full: f64, partial: f64| {
-        // Allow only floating-point rounding at an exact threshold.
-        if value <= full + 1e-9 { 10 } else if value <= partial + 1e-9 { 5 } else { 0 }
-    };
-    let range_points = points(range_percent, 5.0, 8.0);
-    let drift_points = points(drift_percent, 1.0, 2.0);
-    let candle_points = points(max_candle, 1.0, 2.0);
-    Some(Quietness {
-        start, end, range_percent, drift_percent, max_candle_percent: max_candle,
-        range_points, drift_points, candle_points, points: range_points + drift_points + candle_points,
+    let trend_percent = (last_price - first_price) / first_price * 100.0;
+    let peak_percent = (high - first_price) / first_price * 100.0;
+    if ![range_percent, trend_percent, peak_percent].into_iter().all(f64::is_finite) { return None; }
+    // Absorb floating-point rounding at inclusive thresholds, including exact zero.
+    let at_most = |value: f64, limit: f64| value <= limit || (limit > 0.0 && value - limit <= 1e-9);
+    let sideways_points = MARKET_STATE_LEVELS.into_iter().find_map(|(points, range, _, _)|
+        at_most(range_percent, baseline_percent * range).then_some(points)
+    ).unwrap_or(0);
+    let trend_points = MARKET_STATE_LEVELS.into_iter().find_map(|(points, _, trend, peak)|
+        (trend_percent >= 0.0 && at_most(trend_percent, baseline_percent * trend)
+            && at_most(peak_percent, trend_percent * peak)).then_some(points)
+    ).unwrap_or(0);
+    let kind = if trend_points > sideways_points { MarketStateKind::Uptrend } else { MarketStateKind::Sideways };
+    Some(MarketState {
+        start, end, baseline_percent, range_percent, trend_percent, peak_percent,
+        sideways_points, trend_points, points: sideways_points.max(trend_points), kind,
     })
 }
 
@@ -645,67 +675,99 @@ mod tests {
         }
     }
 
-    fn quiet_bars(closes: &[f64], width: f64) -> Vec<Value> {
-        closes.iter().enumerate().map(|(index, price)| {
-            let time = index as i64 * MINUTE_MS;
-            json!([time,price,price+width/2.0,price-width/2.0,price,0,time+MINUTE_MS-1])
-        }).collect()
+    fn market_state_bars(trend: f64, peak: f64, low: f64) -> [Value; 2] {
+        let close = 100.0 + trend;
+        [
+            json!([0, 100, 100.0 + peak, low, 100, 0, 59_999]),
+            json!([60_000, 100, close.max(100.0), close.min(100.0), close, 0, 119_999]),
+        ]
     }
 
     #[test]
-    fn quietness_distinguishes_small_sideways_drift_and_wicks() {
-        let flat = quiet_bars(&[100.0,100.1,99.9,100.0], 0.2);
-        let quiet = measure_quietness(&flat, 0, 4*MINUTE_MS).unwrap();
-        assert_eq!(quiet.points, 30);
-        let rising = quiet_bars(&[100.0,102.0,104.0,106.0], 0.2);
-        let quiet = measure_quietness(&rising, 0, 4*MINUTE_MS).unwrap();
-        assert_eq!(quiet.drift_points, 0);
-        let falling = quiet_bars(&[106.0,104.0,102.0,100.0], 0.2);
-        assert_eq!(measure_quietness(&falling, 0, 4*MINUTE_MS).unwrap().drift_points, 0);
-        let wicks = quiet_bars(&[100.0,100.0,100.0,100.0], 4.0);
-        assert_eq!(measure_quietness(&wicks, 0, 4*MINUTE_MS).unwrap().candle_points, 0);
-        assert!(measure_quietness(&flat[..3], 0, 4*MINUTE_MS).is_none());
-        let mut broken = flat;
-        broken[1][0] = json!(0);
-        assert!(measure_quietness(&broken, 0, 4*MINUTE_MS).is_none());
+    fn sideways_score_uses_inclusive_range_thresholds_and_the_configured_baseline() {
+        for (range, points) in [(5.0, 35), (5.5, 30), (6.0, 25), (6.75, 20), (8.0, 15), (10.0, 10), (15.0, 5)] {
+            let rows = market_state_bars(0.0, range, 100.0);
+            let state = measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0).unwrap();
+            assert_eq!(state.sideways_points, points);
+            assert_eq!(state.trend_points, 0);
+            assert_eq!(state.points, points);
+            assert_eq!(state.kind, MarketStateKind::Sideways);
+            let above = market_state_bars(0.0, range + 0.001, 100.0);
+            assert_eq!(measure_market_state(&above, 0, 2 * MINUTE_MS, 5.0).unwrap().points, points - 5);
+        }
+        let rows = market_state_bars(0.0, 8.0, 100.0);
+        assert_eq!(measure_market_state(&rows, 0, 2 * MINUTE_MS, 8.0).unwrap().points, 35);
+        assert_eq!(measure_market_state(&rows, 0, 2 * MINUTE_MS, 0.0).unwrap().points, 0);
     }
 
     #[test]
-    fn quietness_boundaries_and_combined_score_use_30_plus_20_bonus() {
-        for (range, expected) in [(5.0,10),(5.01,5),(8.0,5),(8.01,0)] {
-            let rows = vec![
-                json!([0,100,100,100,100,0,59999]),
-                json!([60000,100,100.0+range,100,100,0,119999]),
-            ];
-            assert_eq!(measure_quietness(&rows, 0, 2*MINUTE_MS).unwrap().range_points, expected);
+    fn trend_score_checks_the_close_and_peak_limits_for_each_level() {
+        for (trend, peak_factor, points, above_peak_points) in [
+            (1.25, 1.005, 35, 30), (1.75, 1.01, 30, 20), (2.5, 1.01, 25, 20),
+            (3.5, 1.015, 20, 15), (5.0, 1.035, 15, 10), (7.0, 1.06, 10, 5), (10.0, 1.1, 5, 0),
+        ] {
+            let measure = |trend, peak| {
+                measure_market_state(&market_state_bars(trend, peak, 80.0), 0, 2 * MINUTE_MS, 5.0).unwrap()
+            };
+            let state = measure(trend, trend * peak_factor);
+            assert_eq!(state.trend_points, points);
+            assert_eq!(state.sideways_points, 0);
+            assert_eq!(state.points, points);
+            assert_eq!(state.kind, MarketStateKind::Uptrend);
+            let above_trend = trend + 0.001;
+            assert_eq!(measure(above_trend, above_trend * peak_factor).trend_points, points - 5);
+            assert_eq!(measure(trend, trend * peak_factor + 0.001).trend_points, above_peak_points);
         }
-        for (drift, expected) in [(1.0,10),(1.01,5),(2.0,5),(2.01,0)] {
-            let bars = quiet_bars(&[100.0,100.0,100.0+drift,100.0+drift], 0.0);
-            assert_eq!(measure_quietness(&bars, 0, 4*MINUTE_MS).unwrap().drift_points, expected);
+        let falling = market_state_bars(-1.0, 0.0, 80.0);
+        assert_eq!(measure_market_state(&falling, 0, 2 * MINUTE_MS, 5.0).unwrap().trend_points, 0);
+        let zero = market_state_bars(0.0, 0.0, 80.0);
+        assert_eq!(measure_market_state(&zero, 0, 2 * MINUTE_MS, 5.0).unwrap().trend_points, 35);
+    }
+
+    #[test]
+    fn market_state_requires_complete_candles_and_prefers_sideways_on_a_tie() {
+        let mut rows = market_state_bars(1.25, 1.25, 100.0);
+        let state = measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0).unwrap();
+        assert_eq!((state.sideways_points, state.trend_points), (35, 35));
+        assert_eq!(state.kind, MarketStateKind::Sideways);
+        assert!(measure_market_state(&rows[..1], 0, 2 * MINUTE_MS, 5.0).is_none());
+        rows[1][0] = json!(60_001);
+        assert!(measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0).is_none());
+        rows[1][0] = json!(60_000);
+        rows[1][4] = json!(102.0);
+        assert!(measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0).is_none());
+    }
+
+    #[test]
+    fn combined_score_and_order_note_use_the_selected_market_state() {
+        for (rows, label) in [
+            (market_state_bars(0.0, 4.0, 100.0), "异动前横盘 35 分"),
+            (market_state_bars(1.25, 1.25, 95.0), "异动前上升趋势 35 分"),
+        ] {
+            let state = measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0);
+            let score = Score::calculate(state, TurnoverBonus::new(true, Some(1001.0)),
+                BreakoutPosition::Held, FlowScore::new(1, 2, 75.0, 100.0, Side::Long, None));
+            assert_eq!(score.total, 120);
+            assert_eq!(score.price_points, 35);
+            assert_eq!(score.turnover_points, 20);
+            assert!(score.allows_entry(BreakoutPosition::Held));
+            assert!(score.order_note().contains(label));
         }
-        for (width, expected) in [(1.0,10),(1.01,5),(2.0,5),(2.01,0)] {
-            let bars = quiet_bars(&[100.0,100.0], width);
-            assert_eq!(measure_quietness(&bars, 0, 2*MINUTE_MS).unwrap().candle_points, expected);
-        }
-        let quiet = measure_quietness(&quiet_bars(&[100.0,100.0], 0.1), 0, 2*MINUTE_MS);
-        let score = Score::calculate(quiet, TurnoverBonus::new(true, Some(1001.0)),
-            BreakoutPosition::Held, FlowScore::new(1,2,75.0,100.0,Side::Long,None));
-        assert_eq!(score.total, 120);
-        assert_eq!(score.price_points, 30);
-        assert_eq!(score.turnover_points, 20);
-        assert!(score.allows_entry(BreakoutPosition::Held));
         let score = Score::calculate(None, TurnoverBonus::new(true, None),
-            BreakoutPosition::Held, FlowScore::new(1,2,75.0,100.0,Side::Long,None));
-        assert_eq!(score.total, 70);
+            BreakoutPosition::Held, FlowScore::new(1, 2, 75.0, 100.0, Side::Long, None));
+        assert_eq!(score.total, 65);
+        assert_eq!(json!(score)["marketState"], Value::Null);
     }
 
     #[test]
-    fn active_flow_and_depth_use_independent_thresholds_and_cap_at_35() {
+    fn active_flow_and_depth_use_independent_thresholds_and_cap_at_30() {
         for side in [Side::Long, Side::Short] {
-            for (share, points) in [(54.99, 0), (55.0, 10), (59.99, 10), (60.0, 15),
-                (64.99, 15), (65.0, 20), (69.99, 20), (70.0, 30), (74.99, 30), (75.0, 35)] {
+            for (share, points) in [(50.99, 0), (51.0, 5), (54.99, 5), (55.0, 10), (59.99, 10),
+                (60.0, 15), (64.99, 15), (65.0, 20), (69.99, 20), (70.0, 25), (74.99, 25),
+                (75.0, 30), (100.0, 30)] {
                 let buy = if side == Side::Long { share } else { 100.0 - share };
                 let flow = FlowScore::new(1, 2, buy, 100.0, side, None);
+                assert_eq!(flow.active_points, points);
                 assert_eq!(flow.points, points);
                 assert_eq!(flow.depth_points, 0);
             }
@@ -714,11 +776,12 @@ mod tests {
                 (80.0, 25), (100.0, 25)] {
                 let bid = if side == Side::Long { share } else { 100.0 - share };
                 let depth = DepthEvidence { time: 2, bid_usdt: bid, ask_usdt: 100.0 - bid, bid_levels: 1, ask_levels: 1 };
-                let buy = if side == Side::Long { 70.0 } else { 30.0 };
+                let buy = if side == Side::Long { 55.0 } else { 45.0 };
                 let flow = FlowScore::new(1, 2, buy, 100.0, side, Some(depth));
                 assert_eq!(flow.depth_points, points);
                 assert_eq!(flow.depth_max_points, 25);
-                assert_eq!(flow.points, (30 + points).min(35));
+                assert_eq!(flow.points, (10 + points).min(30));
+                assert_eq!(json!(flow)["maxPoints"], 30);
             }
         }
     }

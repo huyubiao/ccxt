@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/basePath";
 import { readMarketResponse } from "@/lib/market-response";
-import type { PositionRequest, TestOrderRequest, Trade, TradingAccountRequest, TradingStatus } from "@/lib/trading-types";
+import type { PositionRequest, Trade, TradingAccountRequest, TradingStatus } from "@/lib/trading-types";
 
 const statusEndpoint = apiUrl("/api/trading");
 const POLL_MS = 4000;
@@ -11,7 +11,7 @@ const POLL_MS = 4000;
 async function update<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, message: string): Promise<T> {
   const response = await fetch(apiUrl(path), {
     method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-    // Entry plus two protective orders can take a few seconds on a slow network.
+    // A position update can require several exchange requests.
     signal: AbortSignal.timeout(45_000),
   });
   return readMarketResponse<T>(response, message);
@@ -71,8 +71,6 @@ export function useTrading() {
     }
   }, []);
 
-  const placeTestOrder = useCallback((request: TestOrderRequest) =>
-    run(() => update<{ trade: Trade }>("/api/trading/test-order", "POST", request, "测试策略下单失败。")), [run]);
   const closeTrade = useCallback((tradeId: string) =>
     run(() => update<{ trade: Trade }>("/api/trading/close", "POST", { tradeId }, "平仓失败。")), [run]);
   const manageTrade = useCallback((request: PositionRequest) =>
@@ -94,5 +92,5 @@ export function useTrading() {
       setError("");
     }), [run]);
 
-  return { mode, data, error, placeTestOrder, closeTrade, manageTrade, deleteTrades, changeAccount };
+  return { mode, data, error, closeTrade, manageTrade, deleteTrades, changeAccount };
 }

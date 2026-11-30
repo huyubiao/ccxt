@@ -64,7 +64,6 @@ pub fn router(
         )
         .route("/api/trading", get(trading_status).delete(trading_delete))
         .route("/api/trading/account", axum::routing::put(trading_account))
-        .route("/api/trading/test-order", post(trading_test_order))
         .route("/api/trading/close", post(trading_close))
         .route("/api/trading/position", post(trading_position))
         .route_layer(middleware::from_fn_with_state(token, require_local_token));
@@ -458,9 +457,6 @@ async fn monitor_rule(
         return error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大。");
     }
     let rule = body.ok().and_then(|Json(value)| {
-        if value.get("up").is_none() || value.get("down").is_none() {
-            return None;
-        }
         let revision = value["accountRevision"].as_str().and_then(|revision| uuid::Uuid::parse_str(revision).ok());
         serde_json::from_value::<Rule>(value)
             .ok()
@@ -470,7 +466,7 @@ async fn monitor_rule(
     let Some((rule, revision)) = rule else {
         return error(
             StatusCode::BAD_REQUEST,
-            "请检查告警时间窗口、涨跌幅、成交额倍数、观察期和延续评分参数。",
+            "请检查告警时间窗口、上涨幅度、成交额倍数、观察期和延续评分参数。",
         );
     };
     if rule.continuation.auto_trade {
@@ -675,32 +671,6 @@ async fn trading_account(
     }
 }
 
-async fn trading_test_order(
-    State(state): State<Service>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Response {
-    let Some(trader) = state.trader else {
-        return no_store(error(StatusCode::FORBIDDEN, "下单仅在本地设置模式下可用。"));
-    };
-    if !has_json(&headers) {
-        return no_store(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "需要 JSON 格式的下单参数。"));
-    }
-    if body_too_large(&body) {
-        return no_store(error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大。"));
-    }
-    let Ok(Json(value)) = body else {
-        return no_store(error(StatusCode::BAD_REQUEST, "下单请求格式无效。"));
-    };
-    let Ok(request) = serde_json::from_value::<crate::test_strategy::Request>(value) else {
-        return no_store(error(StatusCode::BAD_REQUEST, "请检查交易对、方向、金额、杠杆、止损止盈和持仓时间。"));
-    };
-    let Ok(account_revision) = uuid::Uuid::parse_str(&request.account_revision) else {
-        return no_store(error(StatusCode::BAD_REQUEST, "请刷新下单页面并重新确认当前账号。"));
-    };
-    trading_response(trader.submit(request.intent(), account_revision).await)
-}
-
 async fn trading_close(
     State(state): State<Service>,
     headers: HeaderMap,
@@ -817,6 +787,43 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn monitor_accepts_an_upward_only_rule() {
+        let token: Arc<str> = "a".repeat(64).into();
+        let store = Arc::new(Store::open_memory().unwrap());
+        let app = router(
+            Arc::new(Binance::new()),
+            Some(Arc::clone(&store)),
+            Arc::new(Notifier::new(false).unwrap()),
+            None,
+            Some(token.clone()),
+        ).unwrap();
+        let rule = json!({
+            "enabled": true, "notify": false, "up": 6, "seconds": 30,
+            "turnoverMultiple": 3, "observation": {"minutes": 12, "upPercent": 4},
+            "continuation": {"lookbackHours": 16, "maxRangePercent": 6.5}
+        });
+        for (up, status) in [(Value::Null, StatusCode::BAD_REQUEST), (json!(-6), StatusCode::BAD_REQUEST),
+            (json!(6), StatusCode::OK)] {
+            let mut body = rule.clone();
+            body["up"] = up;
+            let request = axum::http::Request::builder()
+                .uri("/api/markets/background-monitor")
+                .method(Method::PUT)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        let saved = store.rule().unwrap();
+        assert_eq!(saved.up, 6.0);
+        assert_eq!(saved.observation.up_percent, 4.0);
+        assert_eq!(saved.continuation.lookback_hours, 16);
+        assert_eq!(saved.continuation.max_range_percent, 6.5);
+    }
+
+    #[tokio::test]
     async fn internal_routes_require_a_server_token_before_reading_json() {
         let token: Arc<str> = "a".repeat(64).into();
         let app = router(
@@ -853,7 +860,6 @@ mod tests {
             ("/api/trading", Method::GET),
             ("/api/trading", Method::DELETE),
             ("/api/trading/account", Method::PUT),
-            ("/api/trading/test-order", Method::POST),
             ("/api/trading/position", Method::POST),
             ("/api/trading/close", Method::POST),
         ] {
@@ -862,6 +868,13 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+        assert_eq!(
+            call("/api/trading/test-order", Method::POST, Some(&token), None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(
             call(notification, Method::POST, Some(&"b".repeat(64)), None)
                 .await

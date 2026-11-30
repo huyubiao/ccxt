@@ -22,6 +22,7 @@ const continuationLabels: Record<ContinuationResult["status"], string> = {
   "flow-unavailable": "告警区间成交不可用，跳过下单", evaluated: "升级评分达标",
 };
 const sideLabels = { long: "多头", short: "空头" };
+const marketStateLabels = { sideways: "异动前横盘", uptrend: "异动前上升趋势" };
 const observationLabels = {
   pending: "等待观察", "queue-skipped": "观察队列已满", "no-trades": "观察窗口内无成交",
   unavailable: "成交数据不可用", interrupted: "观察已中断",
@@ -108,6 +109,8 @@ function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: reado
   const failure = continuationFailure(row, trades);
   const label = failure?.label ?? (result ? continuationLabels[result.status] : "走势观察");
   const { score, side, target, error } = result ?? {};
+  const flowMaxPoints = (score && "breakoutPoints" in score ? score.flow?.maxPoints : undefined) ?? 35;
+  const marketState = score?.marketState;
   if (!score && !observation && !failure) return result ? label : "—";
   return <details className={styles.alertContinuation}>
     <summary>{score && `${score.total} 分 · ${side === "long" ? "做多" : "做空"} · `}{label}
@@ -118,8 +121,8 @@ function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: reado
     {error && error !== failure?.reason && <div>原始错误 · {error}</div>}
     {observation && <BreakoutDetails observation={observation} />}
     {score && ("breakoutPoints" in score ? <>
-      <div>走势评估 {score.breakoutPoints}/35</div>
-      <div>{score.flow ? "同向主动成交 + 订单簿深度" : "同向主动成交"} {score.flowPoints}/35</div>
+      <div>告警后走势评估 {score.breakoutPoints}/35</div>
+      <div>{score.flow ? "同向主动成交 + 订单簿深度" : "同向主动成交"} {score.flowPoints}/{flowMaxPoints}</div>
       {score.flow && <>
         <div>完整告警区间 {formatTime.format(score.flow.start)} 至 {formatTime.format(score.flow.end)}</div>
         <div>同向主动{side === "long" ? "买入" : "卖出"} {formatScorePercent.format(score.flow.alignedPercent)}% · {score.flow.activePoints} 分
@@ -129,7 +132,7 @@ function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: reado
           : "（快照不可用，补充分数为 0）"}</div>
         {score.flow.depth && <div>盘口快照 {formatTime.format(score.flow.depth.time)} · 买盘 {score.flow.depth.bidLevels} 档 {formatMarketAmount(score.flow.depth.bidUsdt)} USDT
           · 卖盘 {score.flow.depth.askLevels} 档 {formatMarketAmount(score.flow.depth.askUsdt)} USDT</div>}
-        <div>两项合计封顶 35 分</div>
+        <div>两项合计封顶 {flowMaxPoints} 分</div>
       </>}
       {score.turnoverBonus ? <>
         <div>告警成交额额外加分 +{score.turnoverPoints}/20（{score.turnoverBonus.first ? "首报成交额倍数" : "本次区间成交额 / 上次告警成交额"}
@@ -137,13 +140,23 @@ function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: reado
         {score.turnoverBonus.currentTurnover != null && <div>本次成交额 {formatMarketAmount(score.turnoverBonus.currentTurnover)} USDT
           · {score.turnoverBonus.first ? "基准成交额" : "上次告警成交额"} {score.turnoverBonus.previousTurnover == null
             ? "不可用" : `${formatMarketAmount(score.turnoverBonus.previousTurnover)} USDT`}</div>}
-        <div>异动前横盘平静度 {score.pricePoints}/30 · 沿用本轮首报</div>
-        {score.quietness ? <>
-          <div>首报前回看区间 {formatTime.format(score.quietness.start)} 至 {formatTime.format(score.quietness.end)}</div>
-          <div>整体振幅 {formatScorePercent.format(score.quietness.rangePercent)}% · {score.quietness.rangePoints}/10</div>
-          <div>前后平均价偏移 {formatScorePercent.format(score.quietness.driftPercent)}% · {score.quietness.driftPoints}/10</div>
-          <div>最大单根振幅 {formatScorePercent.format(score.quietness.maxCandlePercent)}% · {score.quietness.candlePoints}/10</div>
-        </> : <div>首报历史数据不足或获取失败，平静度计 0 分</div>}
+        {marketState !== undefined ? <>
+          <div>异动前行情状态 {score.pricePoints}/35{marketState && ` · ${marketStateLabels[marketState.kind]}`}
+            {row.observationMinutes !== undefined && " · 沿用本轮首报"}</div>
+          {marketState ? <>
+            <div>首报前回看区间 {formatTime.format(marketState.start)} 至 {formatTime.format(marketState.end)}</div>
+            <div>异动前横盘 {marketState.sidewaysPoints}/35（振幅 {formatScorePercent.format(marketState.rangePercent)}%，基准 {formatScorePercent.format(marketState.baselinePercent)}%）</div>
+            <div>异动前上升趋势 {marketState.trendPoints}/35（收盘涨幅 {formatScorePercent.format(marketState.trendPercent)}%，最高涨幅 {formatScorePercent.format(marketState.peakPercent)}%）</div>
+          </> : <div>首报历史数据不足或获取失败，计 0 分</div>}
+        </> : <>
+          <div>异动前横盘平静度 {score.pricePoints}/30 · 沿用本轮首报</div>
+          {score.quietness ? <>
+            <div>首报前回看区间 {formatTime.format(score.quietness.start)} 至 {formatTime.format(score.quietness.end)}</div>
+            <div>整体振幅 {formatScorePercent.format(score.quietness.rangePercent)}% · {score.quietness.rangePoints}/10</div>
+            <div>前后平均价偏移 {formatScorePercent.format(score.quietness.driftPercent)}% · {score.quietness.driftPoints}/10</div>
+            <div>最大单根振幅 {formatScorePercent.format(score.quietness.maxCandlePercent)}% · {score.quietness.candlePoints}/10</div>
+          </> : <div>首报历史数据不足或获取失败，平静度计 0 分</div>}
+        </>}
       </> : <>
         <div>成交额 {score.turnoverPoints}/20</div>
         <div>历史振幅 {score.pricePoints}/10{score.rangePercent === null ? "（历史数据不足）" : `（${formatScorePercent.format(score.rangePercent)}%）`}</div>

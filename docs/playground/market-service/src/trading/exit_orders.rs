@@ -802,7 +802,7 @@ mod tests {
 
     fn trade(side: Side, hedged: bool) -> Trade {
         serde_json::from_value(json!({
-            "id":"trade", "strategy":{"id":"market-spike","name":"异动监控策略"}, "mode":"demo",
+            "id":"trade", "strategy":{"id":"market-spike","name":"异动上涨监控策略"}, "mode":"demo",
             "symbol":"BTCUSDT", "unifiedSymbol":"BTC/USDT:USDT", "side":side, "hedged":hedged,
             "amount":2, "notional":200, "entryPrice":100, "leverage":1, "stopLossPercent":1, "takeProfitPercent":1,
             "deadline":1000, "status":"open", "openedAt":1, "note":"", "orders":[]

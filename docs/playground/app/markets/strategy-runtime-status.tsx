@@ -36,8 +36,7 @@ export default function StrategyRuntimeStatus({ health, background, browser }: P
 
   const rows = [
     ["Rust 行情服务", service],
-    ["异动监控策略", monitor],
-    ["测试策略", { label: "手动触发" }],
+    ["异动上涨监控策略", monitor],
   ] as const;
 
   return (
@@ -47,7 +46,7 @@ export default function StrategyRuntimeStatus({ health, background, browser }: P
         {rows.map(([name, status]) => (
           <div key={name}>
             <dt>{name}</dt>
-            <dd data-tone={"tone" in status ? status.tone : undefined}>{status.label}</dd>
+            <dd data-tone={status.tone}>{status.label}</dd>
           </div>
         ))}
       </dl>

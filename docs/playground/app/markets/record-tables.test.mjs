@@ -32,7 +32,6 @@ const hooks = registerHooks({
 });
 const { default: AlertRecords } = await import("./alert-records.tsx");
 const { default: TradeRecords, PositionControls } = await import("./trade-records.tsx");
-const { default: TestStrategy } = await import("./test-strategy.tsx");
 const { default: BinanceSettings } = await import("./binance-settings.tsx");
 const { default: StrategyRuntimeStatus } = await import("./strategy-runtime-status.tsx");
 const { mergeAlertHistory } = await import("../../lib/alert-history.ts");
@@ -49,25 +48,24 @@ function renderRuntime(props = {}) {
   return renderToStaticMarkup(createElement(StrategyRuntimeStatus, { ...runtime, ...props }));
 }
 
-test("the runtime overview shows current backend activity and identifies the manual strategy", () => {
+test("the runtime overview shows the service and upward monitor status", () => {
   const html = renderRuntime();
   const labels = Array.from(html.matchAll(/<dt>(.*?)<\/dt>/g), ([, label]) => label);
-  assert.deepEqual(labels, ["Rust 行情服务", "异动监控策略", "测试策略"]);
+  assert.deepEqual(labels, ["Rust 行情服务", "异动上涨监控策略"]);
   assert.match(html, /Rust 行情服务<\/dt><dd[^>]*>可访问/);
-  assert.match(html, /异动监控策略<\/dt><dd[^>]*>运行中 · 后台/);
-  assert.match(html, /测试策略<\/dt><dd[^>]*>手动触发/);
+  assert.match(html, /异动上涨监控策略<\/dt><dd[^>]*>运行中 · 后台/);
   assert.match(html, /datetime="1970-01-01T00:00:02.000Z"/i);
 });
 
 test("an unavailable backend or failed status request does not present cached strategies as running", () => {
   const offline = renderRuntime({ health: { ...runtime.health, state: "unavailable" } });
   assert.match(offline, /无法连接 · 重试中/);
-  assert.match(offline, /异动监控策略<\/dt><dd[^>]*>状态未知/);
+  assert.match(offline, /异动上涨监控策略<\/dt><dd[^>]*>状态未知/);
   assert.doesNotMatch(offline, /运行中/);
 
   const failedRead = renderRuntime({ background: { ...runtime.background, readError: "读取失败" } });
   assert.match(failedRead, /Rust 行情服务<\/dt><dd[^>]*>可访问/);
-  assert.match(failedRead, /异动监控策略<\/dt><dd[^>]*>状态未知/);
+  assert.match(failedRead, /异动上涨监控策略<\/dt><dd[^>]*>状态未知/);
 });
 
 test("worker offline, strategy stopped, and browser monitoring have distinct statuses", () => {
@@ -77,7 +75,7 @@ test("worker offline, strategy stopped, and browser monitoring have distinct sta
 
   const rule = { ...runtime.background.data.rule, enabled: false };
   const stopped = renderRuntime(updateBackground({ rule, worker: "idle" }));
-  assert.match(stopped, /异动监控策略<\/dt><dd[^>]*>已停止/);
+  assert.match(stopped, /异动上涨监控策略<\/dt><dd[^>]*>已停止/);
 
   const browser = renderRuntime({ background: { mode: "browser", data: null, readError: "" },
     browser: { enabled: true, receiving: true } });
@@ -179,39 +177,44 @@ test("the new score shows all four weights and explains why a lost breakout skip
   const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
   assert.match(html, /55 分 · 做多 · 突破失守，跳过下单/);
   assert.match(html, /105 \/ 111<div>原始参考价 100<\/div>/);
-  assert.match(html, /走势评估 0\/35/);
+  assert.match(html, /告警后走势评估 0\/35/);
   assert.match(html, /同向主动成交 35\/35/);
   assert.match(html, /成交额 20\/20/);
   assert.match(html, /历史振幅 0\/10（40\.54%）/);
   assert.doesNotMatch(html, /强平 0\/10/);
 });
 
-test("combined flow score shows its interval, notional depth and capped points", () => {
+test("combined flow score shows its interval, notional depth and the cap used by each alert", () => {
   const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 111, previous: 105, change: 5,
     threshold: 3, seconds: 60, requiredMultiple: null, status: "alerted" };
   for (const side of ["long", "short"]) {
+    const isLong = side === "long";
     const flow = {
-      start: 1001, end: 2000, buyUsdt: 700, sellUsdt: 300, alignedPercent: 70,
-      activePoints: 30, depthPercent: 80, depthPoints: 25, depthMaxPoints: 25, points: 35,
-      depth: { time: 3000, bidUsdt: 8000, askUsdt: 2000, bidLevels: 1000, askLevels: 900 },
+      start: 1001, end: 2000, buyUsdt: isLong ? 700 : 300, sellUsdt: isLong ? 300 : 700, alignedPercent: 70,
+      activePoints: 25, depthPercent: 80, depthPoints: 25, depthMaxPoints: 25, points: 30, maxPoints: 30,
+      depth: { time: 3000, bidUsdt: isLong ? 8000 : 2000, askUsdt: isLong ? 2000 : 8000, bidLevels: 1000, askLevels: 900 },
     };
-    const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
-      status: "evaluated", side, target: 80,
-      score: { total: 90, breakoutPoints: 35, flowPoints: 35, pricePoints: 0, turnoverPoints: 20, rangePercent: 40, flow },
-    } } }]);
-    const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-    assert.match(html, /同向主动成交 \+ 订单簿深度 35\/35/);
+    const renderFlow = (evidence) => {
+      const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
+        status: "evaluated", side, target: 80,
+        score: { total: 55 + evidence.points, breakoutPoints: 35, flowPoints: evidence.points, pricePoints: 0,
+          turnoverPoints: 20, rangePercent: 40, flow: evidence },
+      } } }]);
+      return renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+    };
+    const html = renderFlow(flow);
+    assert.match(html, /同向主动成交 \+ 订单簿深度 30\/30/);
     assert.match(html, /完整告警区间/);
-    assert.match(html, new RegExp(`同向主动${side === "long" ? "买入" : "卖出"} 70% · 30 分`));
+    assert.match(html, new RegExp(`同向主动${isLong ? "买入" : "卖出"} 70% · 25 分`));
     assert.match(html, /订单簿深度补充 25\/25/);
     assert.match(html, /买盘 1000 档/);
     assert.match(html, /卖盘 900 档/);
-    assert.match(html, /两项合计封顶 35 分/);
-    flow.depth = null;
-    flow.depthPercent = null;
-    flow.depthPoints = 0;
-    const missing = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+    assert.match(html, /两项合计封顶 30 分/);
+    const missing = renderFlow({ ...flow, depth: null, depthPercent: null, depthPoints: 0, points: 25 });
     assert.match(missing, /快照不可用，补充分数为 0/);
+    const historical = renderFlow({ ...flow, maxPoints: undefined, activePoints: 30, points: 35 });
+    assert.match(historical, /同向主动成交 \+ 订单簿深度 35\/35/);
+    assert.match(historical, /两项合计封顶 35 分/);
   }
 });
 
@@ -231,13 +234,13 @@ test("six movement labels show the trigger, reference and worst prices alongside
     } }]);
     const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
     assert.match(html, new RegExp(`突破后走势 · ${label}`));
-    assert.match(html, new RegExp(`走势评估 ${points}/35`));
+    assert.match(html, new RegExp(`告警后走势评估 ${points}/35`));
     assert.match(html, /门槛价 110/);
     assert.match(html, /参考价 100，5 秒内最不利成交价 99/);
   }
 });
 
-test("quietness displays all three 10 point components and the separate turnover bonus", () => {
+test("historical quietness displays its original 30-point breakdown", () => {
   const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 110, previous: 100, change: 10,
     threshold: 3, seconds: 60, requiredMultiple: null, status: "alerted" };
   const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
@@ -256,9 +259,36 @@ test("quietness displays all three 10 point components and the separate turnover
   assert.doesNotMatch(html, /历史振幅 25\/10/);
 });
 
+test("pre-alert market state shows the selected 35-point result and both component scores", () => {
+  const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 110, previous: 100, change: 10,
+    threshold: 3, seconds: 60, observationMinutes: 15, requiredMultiple: null, status: "alerted" };
+  const renderState = (marketState) => {
+    const pricePoints = marketState?.points ?? 0;
+    const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
+      status: "evaluated", side: "long", target: 80,
+      score: { total: 70 + pricePoints, breakoutPoints: 35, flowPoints: 25, pricePoints, turnoverPoints: 10,
+        rangePercent: marketState?.rangePercent ?? null, turnoverBonus: { first: false, multiple: 21, points: 10 },
+        marketState },
+    } } }]);
+    return renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  };
+  const state = { start: 1, end: 1000, baselinePercent: 5, rangePercent: 6.5, trendPercent: 1.25,
+    peakPercent: 1.25, sidewaysPoints: 20, trendPoints: 35, points: 35, kind: "uptrend" };
+  const html = renderState(state);
+  assert.match(html, /异动前行情状态 35\/35 · 异动前上升趋势 · 沿用本轮首报/);
+  assert.match(html, /首报前回看区间/);
+  assert.match(html, /异动前横盘 20\/35（振幅 6\.5%，基准 5%）/);
+  assert.match(html, /异动前上升趋势 35\/35（收盘涨幅 1\.25%，最高涨幅 1\.25%）/);
+  const sideways = renderState({ ...state, rangePercent: 4, sidewaysPoints: 35, kind: "sideways" });
+  assert.match(sideways, /异动前行情状态 35\/35 · 异动前横盘/);
+  const unavailable = renderState(null);
+  assert.match(unavailable, /异动前行情状态 0\/35 · 沿用本轮首报/);
+  assert.match(unavailable, /首报历史数据不足或获取失败，计 0 分/);
+});
+
 test("trade selection includes finished trades and protects active trades", () => {
   const fixture = {
-    mode: "demo", side: "long", strategy: { name: "测试策略" }, leverage: 2,
+    mode: "demo", side: "long", strategy: { name: "异动上涨监控策略" }, leverage: 2,
     amount: 1, notional: 20, entryPrice: 20, exitPrice: null, orders: [],
     openedAt: Date.UTC(2026, 10, 24), deadline: Date.UTC(2026, 10, 25),
   };
@@ -294,7 +324,7 @@ test("position controls distinguish long and short exits and preserve a partial 
 
 test("trade rows show confirmed fills and combined fees with details collapsed", () => {
   const trade = {
-    id: "trade", mode: "demo", side: "long", symbol: "BTCUSDT", strategy: { name: "测试策略" },
+    id: "trade", mode: "demo", side: "long", symbol: "BTCUSDT", strategy: { name: "异动上涨监控策略" },
     leverage: 1, amount: 1, notional: 100, entryPrice: 100, exitPrice: 110, status: "closed",
     openedAt: 1, deadline: 2, stopLoss: 90, takeProfit: 110, orders: [
       { kind: "entry", side: "buy", triggerPrice: null, status: "filled", execution: { filled: 1, quote: 100 } },
@@ -325,7 +355,7 @@ test("an addition contributes to entry price, fees and PnL on the original trade
 
 test("trade records limit each page while preserving cross-page select all", () => {
   const trades = Array.from({ length: 12 }, (_, index) => ({
-    id: String(index), symbol: `TEST${index}USDT`, strategy: { name: "测试策略" },
+    id: String(index), symbol: `TEST${index}USDT`, strategy: { name: "异动上涨监控策略" },
     mode: "demo", side: "long", leverage: 1, status: "closed", openedAt: index + 1, orders: [],
   }));
   const html = renderToStaticMarkup(createElement(TradeRecords, {
@@ -337,11 +367,6 @@ test("trade records limit each page while preserving cross-page select all", () 
   assert.match(html, /第 1–10 条，共 12 条/);
   assert.match(html, /全选（跨页）/);
   assert.match(html, /<button type="button">下一页<\/button>/);
-});
-
-test("the test order direction menu contains long and short only", () => {
-  const html = renderToStaticMarkup(createElement(TestStrategy, { mode: "local", status: null }));
-  assert.deepEqual([...html.matchAll(/<option value="([^"]+)"/g)].map(([, value]) => value), ["long", "short"]);
 });
 
 test("the account settings only show logout while an account is connected", () => {

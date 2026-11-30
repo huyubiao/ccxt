@@ -353,11 +353,10 @@ impl Store {
         value.map(|value| serde_json::from_str(&value).map_err(Into::into)).transpose()
     }
 
-    pub fn save_round_quietness(&self, round_id: &str, quietness: &Value) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event=json_set(event,'$.quietness',json(?2))
-            WHERE id=(SELECT id FROM monitor_alert WHERE json_extract(event,'$.roundId')=?1
-                ORDER BY json_extract(event,'$.time') ASC LIMIT 1)
-            AND json_type(event,'$.quietness') IS NULL", params![round_id, quietness.to_string()])?;
+    pub fn save_round_market_state(&self, round_id: &str, first_trigger_time: i64, state: &Value) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event=json_set(event,'$.marketState',json(?3))
+            WHERE json_extract(event,'$.roundId')=?1 AND json_extract(event,'$.time')=?2
+            AND json_type(event,'$.marketState') IS NULL", params![round_id, first_trigger_time, state.to_string()])?;
         Ok(())
     }
 
@@ -583,7 +582,15 @@ fn read_rule(db: &Connection) -> Result<Option<Rule>> {
     let Some(saved) = saved else {
         return Ok(None);
     };
-    let rule: Rule = serde_json::from_str(&saved)?;
+    let mut saved: Value = serde_json::from_str(&saved)?;
+    // Older rules that only monitored downward moves had no upward threshold.
+    if let Some(settings) = saved.as_object_mut() {
+        let up = settings.entry("up").or_insert(Value::Null);
+        if up.is_null() {
+            *up = json!(Rule::default().up);
+        }
+    }
+    let rule: Rule = serde_json::from_value(saved)?;
     Ok(Some(rule.restore_saved()))
 }
 
@@ -629,15 +636,13 @@ mod tests {
     fn reads_legacy_rule_with_current_alert_limits() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let mut rule = Rule {
-            up: Some(130.0),
-            down: None,
+            up: 130.0,
             turnover_multiple: 1.25,
             ..Rule::default()
         };
         store.save_rule(rule).unwrap();
         let restored = store.rule().unwrap();
-        assert_eq!(restored.up, Some(100.0));
-        assert_eq!(restored.down, None);
+        assert_eq!(restored.up, 100.0);
         assert_eq!(restored.turnover_multiple, 2.0);
         assert!(restored.is_valid());
         rule.turnover_multiple = 120.0;
@@ -646,13 +651,18 @@ mod tests {
     }
 
     #[test]
-    fn old_rule_json_keeps_its_directions_and_auto_trade_starts_off() {
-        let old: Rule = serde_json::from_value(json!({
-            "enabled":true,"notify":false,"up":null,"down":-5,"seconds":30,"turnoverMultiple":3
-        })).unwrap();
-        assert_eq!(old.up, None);
+    fn old_down_only_rule_defaults_to_five_percent_up() {
+        let store = Store::open_memory().unwrap();
+        let legacy = json!({"enabled":true,"notify":false,"up":null,"down":-9,"seconds":40,"turnoverMultiple":3});
+        store.db().unwrap().execute("INSERT INTO monitor_rule VALUES (1, ?)", [legacy.to_string()]).unwrap();
+        let old = store.rule().unwrap();
+        assert!(old.enabled);
+        assert_eq!(old.up, 5.0);
+        assert_eq!(old.seconds, 40);
         assert!(old.is_valid());
-        assert_eq!(serde_json::to_value(old.observation).unwrap(), json!({"minutes":15,"upPercent":3.0,"downPercent":3.0}));
+        let current = &store.status(1000).unwrap()["rule"];
+        assert!(current.get("down").is_none());
+        assert_eq!(current["observation"], json!({"minutes":15,"upPercent":3.0}));
         assert!(!old.continuation.auto_trade);
         assert_eq!(old.continuation.lookback_hours, 24);
         assert_eq!(old.continuation.max_range_percent, 5.0);
@@ -662,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn first_round_quietness_is_immutable_and_previous_turnover_is_selected_by_time() {
+    fn first_round_market_state_is_immutable_and_previous_turnover_is_selected_by_time() {
         let store = Store::open_memory().unwrap();
         for (id, time, level) in [("first", 1000, 3), ("upgrade", 2000, 5), ("later", 3000, 6)] {
             let event = json!({"roundId":"round","time":time,"level":level,"volume":{"turnover":100}});
@@ -670,27 +680,52 @@ mod tests {
                 "INSERT INTO monitor_alert(id,event,confirmedAt,delivery,nextAttempt) VALUES(?,?,0,'disabled',0)",
                 params![id,event.to_string()]).unwrap();
         }
-        store.save_round_quietness("round", &json!({"points":25,"start":0,"end":900})).unwrap();
-        store.save_round_quietness("round", &json!({"points":0})).unwrap();
-        assert_eq!(store.round_alert("round", None).unwrap().unwrap()["quietness"]["points"], 25);
+        let state = json!({"points":25,"kind":"uptrend","start":0,"end":900});
+        store.save_round_market_state("round", 1000, &state).unwrap();
+        store.save_round_market_state("round", 1000, &Value::Null).unwrap();
+        assert_eq!(store.round_alert("round", None).unwrap().unwrap()["marketState"], state);
         store.save_interval_turnover("round", 2000, 222.0).unwrap();
         let previous = store.round_alert("round", Some(3000)).unwrap().unwrap();
         assert_eq!(previous["level"], 5);
         assert_eq!(previous["intervalTurnover"], 222.0);
+        assert!(previous.get("marketState").is_none());
         assert_eq!(store.round_alert("round", Some(2000)).unwrap().unwrap()["level"], 3);
         assert!(store.round_alert("round", Some(1000)).unwrap().is_none());
     }
 
     #[test]
-    fn saves_independent_observation_settings_with_the_monitor_rule() {
+    fn unavailable_market_state_is_cached_without_substituting_an_upgrade_for_a_missing_first_alert() {
         let store = Store::open_memory().unwrap();
+        for (id, round, time) in [("first", "round", 1000), ("upgrade", "other", 2000)] {
+            let event = json!({"roundId":round,"time":time});
+            store.db().unwrap().execute(
+                "INSERT INTO monitor_alert(id,event,confirmedAt,delivery,nextAttempt) VALUES(?,?,0,'disabled',0)",
+                params![id,event.to_string()]).unwrap();
+        }
+        store.save_round_market_state("round", 1000, &Value::Null).unwrap();
+        store.save_round_market_state("round", 1000, &json!({"points":35})).unwrap();
+        assert_eq!(store.round_alert("round", None).unwrap().unwrap().get("marketState"), Some(&Value::Null));
+        store.save_round_market_state("other", 1000, &json!({"points":35})).unwrap();
+        assert!(store.round_alert("other", None).unwrap().unwrap().get("marketState").is_none());
+    }
+
+    #[test]
+    fn preserves_upward_settings_when_replacing_a_legacy_rule() {
+        let store = Store::open_memory().unwrap();
+        let legacy = json!({
+            "enabled": false, "notify": false, "up": 6.5, "down": -9, "seconds": 30,
+            "turnoverMultiple": 3, "observation": {"minutes": 22, "upPercent": 3.25, "downPercent": 7}
+        });
+        store.db().unwrap().execute("INSERT INTO monitor_rule VALUES (1, ?)", [legacy.to_string()]).unwrap();
         let rule = Rule {
-            observation: crate::strategy::ObservationRule { minutes: 22, up_percent: 3.25, down_percent: 7.0 },
+            up: 6.5,
+            observation: crate::strategy::ObservationRule { minutes: 22, up_percent: 3.25 },
             ..Rule::default()
         };
+        assert_eq!(store.rule().unwrap(), rule);
         store.save_rule(rule).unwrap();
         assert_eq!(store.rule().unwrap(), rule);
-        assert_eq!(store.status(1_000).unwrap()["rule"]["observation"], json!({"minutes":22,"upPercent":3.25,"downPercent":7.0}));
+        assert_eq!(store.status(1_000).unwrap()["rule"]["observation"], json!({"minutes":22,"upPercent":3.25}));
     }
 
     #[test]

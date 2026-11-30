@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const MIN_WINDOW_SECONDS: u32 = 10;
 pub const MAX_WINDOW_SECONDS: u32 = 300;
 pub const MARKET_SPIKE_ID: &str = "market-spike";
-pub const MARKET_SPIKE_NAME: &str = "异动监控策略";
+pub const MARKET_SPIKE_NAME: &str = "异动上涨监控策略";
 const MIN_PERCENT: f64 = 2.0;
 const MAX_PERCENT: f64 = 100.0;
 const MIN_TURNOVER_MULTIPLE: f64 = 2.0;
@@ -17,7 +17,6 @@ const BASELINE_MINUTES: usize = 60;
 pub struct ObservationRule {
     pub minutes: u32,
     pub up_percent: f64,
-    pub down_percent: f64,
 }
 
 impl Default for ObservationRule {
@@ -25,25 +24,13 @@ impl Default for ObservationRule {
         Self {
             minutes: 15,
             up_percent: 3.0,
-            down_percent: 3.0,
         }
     }
 }
 
 impl ObservationRule {
-    fn signed_step(self, direction: f64) -> f64 {
-        if direction < 0.0 {
-            -self.down_percent
-        } else {
-            self.up_percent
-        }
-    }
-
     fn is_valid(self) -> bool {
-        self.minutes > 0
-            && [self.up_percent, self.down_percent]
-                .into_iter()
-                .all(|percent| percent > 0.0 && percent <= MAX_PERCENT)
+        self.minutes > 0 && self.up_percent > 0.0 && self.up_percent <= MAX_PERCENT
     }
 }
 
@@ -52,8 +39,7 @@ impl ObservationRule {
 pub struct Rule {
     pub enabled: bool,
     pub notify: bool,
-    pub up: Option<f64>,
-    pub down: Option<f64>,
+    pub up: f64,
     pub seconds: u32,
     pub turnover_multiple: f64,
     #[serde(default)]
@@ -90,11 +76,7 @@ impl ContinuationRule {
 
 impl Rule {
     pub fn is_valid(self) -> bool {
-        (self.up.is_some() || self.down.is_some())
-            && self.up.is_none_or(|up| (MIN_PERCENT..=MAX_PERCENT).contains(&up))
-            && self
-                .down
-                .is_none_or(|down| (-MAX_PERCENT..=-MIN_PERCENT).contains(&down))
+        (MIN_PERCENT..=MAX_PERCENT).contains(&self.up)
             && (MIN_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(&self.seconds)
             && (MIN_TURNOVER_MULTIPLE..=MAX_TURNOVER_MULTIPLE).contains(&self.turnover_multiple)
             && self.observation.is_valid()
@@ -107,8 +89,7 @@ impl Rule {
     }
 
     pub fn restore_saved(mut self) -> Self {
-        self.up = self.up.map(|up| up.clamp(MIN_PERCENT, MAX_PERCENT));
-        self.down = self.down.map(|down| down.clamp(-MAX_PERCENT, -MIN_PERCENT));
+        self.up = self.up.clamp(MIN_PERCENT, MAX_PERCENT);
         self.seconds = self.seconds.max(MIN_WINDOW_SECONDS);
         self.turnover_multiple = self
             .turnover_multiple
@@ -122,8 +103,7 @@ impl Default for Rule {
         Self {
             enabled: false,
             notify: false,
-            up: Some(5.0),
-            down: Some(-5.0),
+            up: 5.0,
             seconds: 30,
             turnover_multiple: 3.0,
             observation: ObservationRule::default(),
@@ -202,7 +182,7 @@ struct Series {
 
 impl Series {
     fn new(first: Move, rule: ObservationRule, volume: Volume, confirmed_at: i64) -> Self {
-        let log_step = (rule.signed_step(first.threshold) / 100.0).ln_1p();
+        let log_step = (rule.up_percent / 100.0).ln_1p();
         let highest_band = reached_band(first.original_reference, first.sample.price, log_step);
         Self {
             latest: first,
@@ -214,7 +194,7 @@ impl Series {
 
     fn upgrade(&mut self, sample: Sample, rule: ObservationRule) -> Option<Move> {
         let reference = self.latest.original_reference;
-        let threshold = rule.signed_step(self.latest.threshold);
+        let threshold = rule.up_percent;
         let log_step = (threshold / 100.0).ln_1p();
         let band = reached_band(reference, sample.price, log_step);
         if band <= self.highest_band {
@@ -268,14 +248,6 @@ pub struct PriceWindow {
     series: Option<Series>,
 }
 
-fn returned_to_reference(movement: Move, price: f64) -> bool {
-    if movement.threshold > 0.0 {
-        price <= movement.original_reference
-    } else {
-        price >= movement.original_reference
-    }
-}
-
 impl PriceWindow {
     pub fn observe(&mut self, sample: Sample, rule: Rule) -> Option<Detection> {
         if !sample.price.is_finite()
@@ -284,9 +256,9 @@ impl PriceWindow {
         {
             return None;
         }
-        let previous = self.latest.replace(sample);
+        self.latest = Some(sample);
         if let Some(pending) = self.pending {
-            if returned_to_reference(pending, sample.price) {
+            if sample.price <= pending.original_reference {
                 self.pending = None;
                 self.samples.push_back(sample);
             }
@@ -294,7 +266,7 @@ impl PriceWindow {
         }
         if let Some(series) = &mut self.series {
             let elapsed = sample.time - series.last_alert_time;
-            if !returned_to_reference(series.latest, sample.price)
+            if sample.price > series.latest.original_reference
                 && elapsed < i64::from(rule.observation.minutes) * 60_000
             {
                 if elapsed < 0 {
@@ -316,28 +288,19 @@ impl PriceWindow {
         {
             self.samples.pop_front();
         }
-        let directions = if previous.is_some_and(|previous| sample.price < previous.price) {
-            [rule.down, rule.up]
-        } else {
-            [rule.up, rule.down]
-        };
-        let first = directions.into_iter().flatten().find_map(|threshold| {
-            let reference = self.samples.iter().fold(sample, |extreme, prior| {
-                if (threshold > 0.0 && prior.price <= extreme.price)
-                    || (threshold < 0.0 && prior.price >= extreme.price) {
-                    *prior
-                } else {
-                    extreme
-                }
-            });
-            first_move(reference.price, sample, threshold).map(|movement| Move {
-                interval_start: reference.time, ..movement
-            })
+        let reference = self.samples.iter().fold(sample, |lowest, prior| {
+            // Use the latest sample when prices tie.
+            if prior.price < lowest.price || (prior.price == lowest.price && prior.time > lowest.time) {
+                *prior
+            } else {
+                lowest
+            }
         });
-        let Some(first) = first else {
+        let Some(mut first) = first_move(reference.price, sample, rule.up) else {
             self.samples.push_back(sample);
             return None;
         };
+        first.interval_start = reference.time;
         self.samples.clear();
         self.pending = Some(first);
         Some(Detection::CheckTurnover(first))
@@ -379,13 +342,7 @@ fn first_move(original_reference: f64, sample: Sample, threshold: f64) -> Option
             break;
         }
         let at_target = (sample.price - next).abs() <= f64::EPSILON * sample.price.max(next) * 4.0;
-        if !at_target
-            && (if threshold > 0.0 {
-                sample.price < next
-            } else {
-                sample.price > next
-            })
-        {
+        if !at_target && sample.price < next {
             break;
         }
         previous = target;
@@ -413,8 +370,7 @@ mod tests {
     #[test]
     fn rule_validates_percentage_and_turnover_limits_inclusively() {
         let mut rule = Rule {
-            up: Some(100.0),
-            down: Some(-100.0),
+            up: 100.0,
             turnover_multiple: 2.0,
             ..Rule::default()
         };
@@ -422,13 +378,13 @@ mod tests {
         rule.turnover_multiple = 100.0;
         assert!(rule.is_valid());
         for invalid in [
-            Rule { up: Some(100.01), ..rule },
-            Rule { down: Some(-100.01), ..rule },
+            Rule { up: 100.01, ..rule },
+            Rule { up: -5.0, ..rule },
             Rule { turnover_multiple: 1.99, ..rule },
             Rule { turnover_multiple: 100.01, ..rule },
             Rule { observation: ObservationRule { minutes: 0, ..rule.observation }, ..rule },
             Rule { observation: ObservationRule { up_percent: 0.0, ..rule.observation }, ..rule },
-            Rule { observation: ObservationRule { down_percent: 101.0, ..rule.observation }, ..rule },
+            Rule { observation: ObservationRule { up_percent: 101.0, ..rule.observation }, ..rule },
         ] {
             assert!(!invalid.is_valid());
         }
@@ -440,29 +396,26 @@ mod tests {
 
     #[test]
     fn full_interval_uses_latest_extreme_and_previous_alert_even_after_skipped_bands() {
-        for (prices, threshold) in [([100.0, 100.0, 106.0, 110.0], 5.0),
-            ([100.0, 100.0, 94.0, 88.0], -5.0)] {
-            let mut window = PriceWindow::default();
-            let rule = Rule { up: (threshold > 0.0).then_some(threshold),
-                down: (threshold < 0.0).then_some(threshold), ..Rule::default() };
-            window.observe(sample(1000, prices[0]), rule);
-            window.observe(sample(2000, prices[1]), rule);
-            let Some(Detection::CheckTurnover(first)) = window.observe(sample(3000, prices[2]), rule) else {
-                panic!("expected first alert");
-            };
-            assert_eq!(first.interval_start, 2000);
-            window.settle(3000, rule.observation, Some((Volume::new(Some(10.0), Some(1.0)), 4000)));
-            let Some(Detection::Confirmed(next, _)) = window.observe(sample(5000, prices[3]), rule) else {
-                panic!("expected upgrade");
-            };
-            assert_eq!(next.interval_start, 3001);
-        }
+        let mut window = PriceWindow::default();
+        let rule = Rule::default();
+        assert!(window.observe(sample(1000, 120.0), rule).is_none());
+        assert!(window.observe(sample(1500, 100.0), rule).is_none());
+        assert!(window.observe(sample(2000, 100.0), rule).is_none());
+        let Some(Detection::CheckTurnover(first)) = window.observe(sample(3000, 106.0), rule) else {
+            panic!("expected first alert");
+        };
+        assert_eq!(first.interval_start, 2000);
+        window.settle(3000, rule.observation, Some((Volume::new(Some(10.0), Some(1.0)), 4000)));
+        let Some(Detection::Confirmed(next, _)) = window.observe(sample(5000, 115.0), rule) else {
+            panic!("expected upgrade");
+        };
+        assert_eq!(next.interval_start, 3001);
     }
 
     #[test]
     fn starts_observing_after_confirmation_and_ignores_earlier_upgrades() {
         let mut window = PriceWindow::default();
-        let rule = Rule { down: None, ..Rule::default() };
+        let rule = Rule::default();
         assert!(window.observe(sample(1_000, 100.0), rule).is_none());
         let Some(Detection::CheckTurnover(first)) =
             window.observe(sample(2_000, 106.0), rule)
@@ -494,11 +447,11 @@ mod tests {
     }
 
     #[test]
-    fn compounded_observation_bands_follow_the_first_direction_until_return() {
+    fn compounded_observation_bands_ignore_declines_and_restart_after_return() {
         let volume = Volume::new(Some(6.0), Some(2.0));
         let rule = Rule {
-            up: Some(3.0), down: Some(-3.0),
-            observation: ObservationRule { minutes: 8, up_percent: 4.0, down_percent: 6.0 },
+            up: 3.0,
+            observation: ObservationRule { minutes: 8, up_percent: 4.0 },
             ..Rule::default()
         };
         let mut window = PriceWindow::default();
@@ -521,35 +474,26 @@ mod tests {
         assert!(window.observe(sample(98_000, 108.16), rule).is_none());
         assert!(window.observe(sample(99_000, 100.0), rule).is_none());
         assert!(window.series.is_none());
-        let Some(Detection::CheckTurnover(down)) = window.observe(sample(100_000, 97.0), rule) else {
-            panic!("expected a new round in the opposite direction");
+        assert!(window.observe(sample(100_000, 97.0), rule).is_none());
+        assert!(window.observe(sample(101_000, 90.0), rule).is_none());
+        let Some(Detection::CheckTurnover(next)) = window.observe(sample(102_000, 92.7), rule) else {
+            panic!("expected a new upward alert from the recent low");
         };
-        assert_eq!(down.threshold, -3.0);
-        window.settle(down.sample.time, rule.observation, Some((volume, down.sample.time)));
-        assert!(window.observe(sample(101_000, 94.01), rule).is_none());
-        for (time, price, level) in [(102_000, 94.0, 2), (103_000, 88.36, 3)] {
-            let Some(Detection::Confirmed(upgrade, _)) = window.observe(sample(time, price), rule) else {
-                panic!("expected a downward upgrade");
-            };
-            assert_eq!((upgrade.level, upgrade.threshold), (level, -6.0));
-            assert_eq!(upgrade.original_reference, 100.0);
-        }
-        assert!(window.observe(sample(104_000, 100.01), rule).is_none());
-        assert!(window.series.is_none());
+        assert_eq!((next.level, next.threshold, next.original_reference), (1, 3.0, 90.0));
     }
 
     #[test]
     fn exited_pending_check_cannot_confirm_or_cancel_a_new_series() {
         let mut window = PriceWindow::default();
-        let rule = Rule { up: None, seconds: 10, observation: ObservationRule { minutes: 1, ..ObservationRule::default() }, ..Rule::default() };
+        let rule = Rule { seconds: 10, observation: ObservationRule { minutes: 1, ..ObservationRule::default() }, ..Rule::default() };
         window.observe(sample(1_000, 100.0), rule);
-        let Some(Detection::CheckTurnover(old)) = window.observe(sample(2_000, 95.0), rule)
+        let Some(Detection::CheckTurnover(old)) = window.observe(sample(2_000, 105.0), rule)
         else {
             panic!("expected initial check");
         };
-        assert!(window.observe(sample(3_000, 100.1), rule).is_none());
+        assert!(window.observe(sample(3_000, 99.0), rule).is_none());
         assert!(!window.has_pending_series(old.sample.time));
-        let Some(Detection::CheckTurnover(new)) = window.observe(sample(4_000, 94.0), rule)
+        let Some(Detection::CheckTurnover(new)) = window.observe(sample(4_000, 104.0), rule)
         else {
             panic!("expected a fresh check");
         };
@@ -560,7 +504,7 @@ mod tests {
         window.settle(new.sample.time, rule.observation, Some((volume, 4_002)));
         assert_eq!(window.series.as_ref().unwrap().latest, new);
         assert!(matches!(
-            window.observe(sample(5_000, 89.0), rule),
+            window.observe(sample(5_000, 108.0), rule),
             Some(Detection::Confirmed(_, _))
         ));
     }
@@ -605,8 +549,7 @@ mod tests {
     fn each_upgrade_resets_the_configured_deadline() {
         let mut window = PriceWindow::default();
         let rule = Rule {
-            down: None,
-            observation: ObservationRule { minutes: 2, up_percent: 5.0, down_percent: 5.0 },
+            observation: ObservationRule { minutes: 2, up_percent: 5.0 },
             ..Rule::default()
         };
         let tick = |window: &mut PriceWindow, time, price| window.observe(sample(time, price), rule);
