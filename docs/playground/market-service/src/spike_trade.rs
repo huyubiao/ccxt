@@ -5,16 +5,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Semaphore};
 
-use crate::binance::{number, Binance, Contract, Endpoint, TradeWindow, VOLUME_DELAY_MS};
+use crate::binance::{number, Binance, Contract, Endpoint, TradeWindow};
+use crate::monitor::LatestQuotes;
 use crate::now_ms;
+use crate::recent_trades::RecentTrades;
 use crate::store::{Result, Store};
-use crate::strategy::{Move, Rule, Volume, MARKET_SPIKE_ID, MARKET_SPIKE_NAME};
-use crate::trading::{OrderIntent, RoundOrder, Side, Trader};
+use crate::strategy::{spike_deadline, Move, Rule, Sample, Volume, MARKET_SPIKE_ID, MARKET_SPIKE_NAME, MIN_FIRST_ORDER_SCORE, SPIKE_DEADLINE_MS};
+use crate::trading::{EntryBudget, OrderIntent, PreparedEntry, PreparedIncrease, RoundIncrease, RoundOrder, Side, SpikeExitPlan, Trader, ENTRY_DEADLINE_ERROR};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-const MAX_ALERT_AGE_MS: i64 = 45_000;
-const ORDER_SCORE: u8 = 80;
+const MAX_UPGRADE_SCORE_AGE_MS: i64 = 45_000;
+const MAX_ENTRY_QUOTE_AGE_MS: i64 = 5_000;
+const ENTRY_DEPTH_DELAY_MS: i64 = 3_500;
 const FLOW_MAX_POINTS: u8 = 30;
 const BREAKOUT_WINDOW_MS: i64 = 5_000;
 // Points, sideways range multiplier, trend multiplier, and peak-to-trend multiplier.
@@ -62,20 +65,16 @@ pub(crate) enum BreakoutObservation {
 
 pub(crate) async fn observe_breakout(
     binance: &Binance,
+    recent: &RecentTrades,
     symbol: &str,
     movement: Move,
     upward: bool,
 ) -> BreakoutObservation {
     let start = movement.sample.time + 1;
     let end = start + BREAKOUT_WINDOW_MS;
-    let trades = tokio::time::timeout(Duration::from_secs(15), async {
-        let delay = (end - 1 + VOLUME_DELAY_MS - now_ms()).max(0) as u64;
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        binance.trade_window(symbol, start, end).await
-    })
-    .await;
+    let trades = binance.timely_trade_window(recent, symbol, start, end, movement.sample.time + SPIKE_DEADLINE_MS).await;
     match trades {
-        Ok(Ok(trades)) => measure_breakout(trades, movement.sample.price, movement.previous, upward),
+        Ok(trades) => measure_breakout(trades, movement.sample.price, movement.previous, upward),
         _ => BreakoutObservation::Unavailable,
     }
 }
@@ -138,6 +137,19 @@ pub struct Evaluation {
     pub(crate) observation: Option<oneshot::Receiver<BreakoutObservation>>,
     pub rule: Rule,
     pub owner: String,
+    pub reference_price: f64,
+    pub level: u32,
+    pub next_alert_price: f64,
+    pub(crate) latest_quotes: Arc<LatestQuotes>,
+    pub(crate) recent_trades: Arc<RecentTrades>,
+}
+
+pub(crate) struct FirstEvidence {
+    depth: Option<DepthEvidence>,
+    state: Option<MarketState>,
+    flow: Option<(f64, f64)>,
+    observation: BreakoutObservation,
+    order: std::result::Result<Option<PreparedEntry>, String>,
 }
 
 #[derive(Serialize)]
@@ -235,17 +247,19 @@ fn measure_depth(book: Value, now: i64) -> Option<DepthEvidence> {
     })
 }
 
-async fn interval_flow(binance: &Binance, symbol: &str, start: i64, end: i64) -> Option<(f64, f64)> {
+async fn interval_flow(
+    binance: &Binance, recent: &RecentTrades, symbol: &str, start: i64, end: i64,
+) -> Option<(f64, f64)> {
     if start >= end { return None; }
     let first_minute = (start + MINUTE_MS - 1).div_euclid(MINUTE_MS) * MINUTE_MS;
     let last_minute = end.div_euclid(MINUTE_MS) * MINUTE_MS;
     if first_minute > last_minute {
-        let trades = binance.trade_window(symbol, start, end).await.ok()?;
+        let trades = binance.trade_window(symbol, start, end, Some(recent)).await.ok()?;
         return (trades.total > 0.0).then_some((trades.taker_buy, trades.total));
     }
     let (head, tail) = tokio::join!(
-        binance.trade_window(symbol, start, first_minute),
-        binance.trade_window(symbol, last_minute, end),
+        binance.trade_window(symbol, start, first_minute, Some(recent)),
+        binance.trade_window(symbol, last_minute, end, Some(recent)),
     );
     let (head, tail) = (head.ok()?, tail.ok()?);
     let mut buy = head.taker_buy + tail.taker_buy;
@@ -315,7 +329,21 @@ impl Score {
     }
 
     fn allows_entry(&self, position: BreakoutPosition) -> bool {
-        position != BreakoutPosition::Lost && self.total >= ORDER_SCORE
+        position != BreakoutPosition::Lost && self.total >= MIN_FIRST_ORDER_SCORE
+    }
+
+    fn increase_notional(&self, level: u32, initial: f64) -> Option<f64> {
+        let state = self.market_state.as_ref()?;
+        let (minimum_breakout, base): (u8, u8) = match state.kind {
+            MarketStateKind::Sideways => (15, 35),
+            MarketStateKind::Uptrend => (20, 40),
+        };
+        if !(2..=4).contains(&level) || state.points < 20 || self.breakout_points < minimum_breakout {
+            return None;
+        }
+        let points = self.breakout_points + state.points + self.turnover_points;
+        let amount = initial * f64::from(points.saturating_sub(base)) / f64::from(30 + 10 * level);
+        (amount.is_finite() && amount > 0.0).then_some(amount)
     }
 
     fn order_note(&self) -> String {
@@ -388,6 +416,68 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
+    pub(crate) async fn protect_upgrade(
+        &self, id: &str, owner: &str, rule: Rule, round_id: &str, plan: SpikeExitPlan,
+    ) -> Result<()> {
+        if *self.stop.borrow() || self.store.rule()? != rule { return Ok(()); }
+        if let Err(error) = self.trader.raise_spike_stops(round_id, plan).await {
+            self.store.save_spike_protection_error(id, owner, &error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_first(
+        &self, contract: &Contract, movement: Move, rule: Rule, recent: &RecentTrades, observations: &Binance,
+    ) -> FirstEvidence {
+        let time = movement.sample.time;
+        let start = time + 1;
+        let end = start + BREAKOUT_WINDOW_MS;
+        let score_deadline = tokio::time::Instant::now() + Duration::from_millis(
+            (time + BREAKOUT_WINDOW_MS - now_ms()).max(0) as u64,
+        );
+        let depth = async {
+            let delay = (time + ENTRY_DEPTH_DELAY_MS - now_ms()).max(0) as u64;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let book = tokio::time::timeout_at(score_deadline, self.binance.get::<Value>(
+                Endpoint::Depth, json!({"symbol":contract.id,"limit":1000}),
+            )).await.ok()?.ok()?;
+            measure_depth(book, now_ms())
+        };
+        let state = async {
+            let state = async {
+                let _slot = self.slots.acquire().await.ok()?;
+                historical_market_state(&self.binance, contract, time, i64::from(rule.seconds),
+                    u64::from(rule.continuation.lookback_hours), rule.continuation.max_range_percent).await
+            };
+            tokio::time::timeout_at(score_deadline, state).await.ok().flatten()
+        };
+        let observation = async {
+            match observations.timely_trade_window(recent, &contract.id, start, end, time + SPIKE_DEADLINE_MS).await {
+                Ok(trades) => measure_breakout(trades, movement.sample.price, movement.previous, true),
+                Err(_) => BreakoutObservation::Unavailable,
+            }
+        };
+        let order = async {
+            if rule.continuation.auto_trade {
+                self.trader.prepare_spike_entry(contract, Side::Long, time).await
+            } else {
+                Ok(None)
+            }
+        };
+        let (depth, state, flow, observation, order) = tokio::join!(
+            depth, state, interval_flow(&self.binance, recent, &contract.id, movement.interval_start, start),
+            observation, order,
+        );
+        FirstEvidence { depth, state, flow, observation, order }
+    }
+
+    fn finish_entry_timeout(&self, job: &Evaluation) -> Result<()> {
+        self.store.finish_breakout_observation(&job.id, &job.owner, &json!(BreakoutObservation::Unavailable))?;
+        self.store.finish_spike_evaluation(&job.id, &json!({
+            "status":"timed-out","error":ENTRY_DEADLINE_ERROR,"side":job.side,"target":MIN_FIRST_ORDER_SCORE,
+        }))
+    }
+
     async fn market_state(&self, job: &Evaluation) -> Result<Option<MarketState>> {
         let _lock = self.market_state_lock.lock().await;
         let Some(first) = self.store.round_alert(&job.round_id, None)? else { return Ok(None); };
@@ -423,7 +513,8 @@ impl Evaluator {
             Some(saved)
         } else if let (Some(start), Some(time)) = (previous["intervalStart"].as_i64(), previous["time"].as_i64()) {
             let flow = tokio::time::timeout(Duration::from_secs(12),
-                interval_flow(&self.binance, &job.contract.id, start, time + 1)).await.ok().flatten();
+                interval_flow(&self.binance, &job.recent_trades, &job.contract.id, start, time + 1))
+                .await.ok().flatten();
             if let Some((_, amount)) = flow {
                 self.store.save_interval_turnover(&job.round_id, time, amount)?;
             }
@@ -436,67 +527,127 @@ impl Evaluator {
         Ok(bonus)
     }
 
-    pub async fn evaluate(&self, mut job: Evaluation) -> Result<()> {
-        let (depth, account_revision) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(8),
-                self.binance.get::<Value>(Endpoint::Depth, json!({"symbol":job.contract.id,"limit":1000}))),
-            async {
-                if job.rule.continuation.auto_trade {
-                    self.trader.auto_account_revision().await
-                } else {
-                    None
-                }
-            },
-        );
-        let depth = depth.ok().and_then(|book| book.ok()).and_then(|book| measure_depth(book, now_ms()));
-        let _permit = self.slots.acquire().await?;
-        let current = || !*self.stop.borrow() && now_ms() - job.trigger_time <= MAX_ALERT_AGE_MS;
+    pub async fn evaluate(
+        &self, mut job: Evaluation, prepared: Option<oneshot::Receiver<Option<FirstEvidence>>>,
+    ) -> Result<()> {
+        let deadline = job.trigger_time + if job.entry_candidate { SPIKE_DEADLINE_MS } else { MAX_UPGRADE_SCORE_AGE_MS };
+        let expired = || now_ms() >= deadline;
+        let current = || !*self.stop.borrow() && !expired();
+        if job.entry_candidate && expired() {
+            return self.finish_entry_timeout(&job);
+        }
         if !current() || self.store.rule()? != job.rule {
             return self
                 .store
                 .finish_spike_evaluation(&job.id, &json!({"status":"interrupted"}));
         }
-        let Some(observation) = job.observation.take() else {
-            return self.store.finish_spike_evaluation(&job.id, &json!({"status":"observation-unavailable","side":job.side,"target":ORDER_SCORE}));
+        let (market_state, observation, flow, depth, order, increase) = if let Some(prepared) = prepared {
+            let Ok(Ok(Some(prepared))) = tokio::time::timeout_at(spike_deadline(job.trigger_time), prepared).await else {
+                return self.finish_entry_timeout(&job);
+            };
+            self.store.finish_breakout_observation(&job.id, &job.owner, &json!(prepared.observation))?;
+            self.store.save_round_market_state(&job.round_id, job.first_trigger_time, &json!(prepared.state))?;
+            let state = self.store.round_alert(&job.round_id, None)?
+                .and_then(|first| first.get("marketState").cloned())
+                .map(serde_json::from_value).transpose()?.flatten();
+            (state, prepared.observation, prepared.flow, prepared.depth, prepared.order, None)
+        } else {
+            let Some(observation) = job.observation.take() else {
+                return self.store.finish_spike_evaluation(&job.id, &json!({"status":"observation-unavailable","side":job.side,"target":MIN_FIRST_ORDER_SCORE}));
+            };
+            let evidence = async {
+                let _permit = self.slots.acquire().await?;
+                if !current() || self.store.rule()? != job.rule {
+                    return Result::Ok(None);
+                }
+                Ok(Some(tokio::join!(
+                    tokio::time::timeout_at(spike_deadline(job.trigger_time), self.market_state(&job)),
+                    observation,
+                    tokio::time::timeout_at(spike_deadline(job.trigger_time), interval_flow(
+                        &self.binance, &job.recent_trades, &job.contract.id, job.interval_start, job.trigger_time + 1,
+                    )),
+                )))
+            };
+            let depth = async {
+                let book = tokio::time::timeout_at(spike_deadline(job.trigger_time - 1_000),
+                    self.binance.get::<Value>(Endpoint::Depth, json!({"symbol":job.contract.id,"limit":1000})))
+                    .await.ok()?.ok()?;
+                measure_depth(book, now_ms())
+            };
+            let prepare_increase = async {
+                if !(2..=4).contains(&job.level) || !job.rule.continuation.auto_trade { return None; }
+                tokio::time::timeout_at(spike_deadline(job.trigger_time - 1_000),
+                    self.trader.prepare_spike_increase(&job.round_id, job.trigger_time))
+                    .await.ok()?.ok()?
+            };
+            let (depth, evidence, increase) = tokio::join!(depth, evidence, prepare_increase);
+            let Some((state, observation, flow)) = evidence? else {
+                return self.store.finish_spike_evaluation(&job.id, &json!({"status":"interrupted"}));
+            };
+            (state.ok().transpose()?.flatten(), observation.unwrap_or(BreakoutObservation::Unavailable),
+                flow.ok().flatten(), depth, Ok(None), increase)
         };
-        let (market_state, observation, flow) = tokio::join!(
-            self.market_state(&job),
-            observation,
-            tokio::time::timeout(Duration::from_secs(12),
-                interval_flow(&self.binance, &job.contract.id, job.interval_start, job.trigger_time + 1)),
-        );
-        let Ok(BreakoutObservation::Ready { position, .. }) = observation else {
+        if job.entry_candidate && expired() {
+            return self.finish_entry_timeout(&job);
+        }
+        let BreakoutObservation::Ready { position, last_trade_time, worst_price, .. } = observation else {
             let status = if current() { "observation-unavailable" } else { "interrupted" };
-            return self.store.finish_spike_evaluation(&job.id, &json!({"status":status,"side":job.side,"target":ORDER_SCORE}));
+            return self.store.finish_spike_evaluation(&job.id, &json!({"status":status,"side":job.side,"target":MIN_FIRST_ORDER_SCORE}));
         };
-        let Ok(Some((buy, total))) = flow else {
+        let plan = SpikeExitPlan::from_low(job.level, job.trigger_time, worst_price, job.next_alert_price);
+        let Some((buy, total)) = flow else {
             return self.store.finish_spike_evaluation(&job.id, &json!({
-                "status":"flow-unavailable","side":job.side,"target":ORDER_SCORE
+                "status":"flow-unavailable","side":job.side,"target":MIN_FIRST_ORDER_SCORE
             }));
         };
         let depth = depth.filter(|book| now_ms() - book.time <= 15_000);
         let flow = FlowScore::new(job.interval_start, job.trigger_time, buy, total, job.side, depth);
         self.store.save_interval_turnover(&job.round_id, job.trigger_time, total)?;
-        let bonus = self.turnover_bonus(&job, total).await?;
+        let bonus = tokio::time::timeout_at(spike_deadline(job.trigger_time), self.turnover_bonus(&job, total))
+            .await.ok().transpose()?.unwrap_or_else(|| TurnoverBonus::new(job.entry_candidate, None));
         let score = Score::calculate(
-            market_state?, bonus, position, flow,
+            market_state, bonus, position, flow,
         );
-        let mut result = json!({"score":score,"side":job.side,"target":ORDER_SCORE});
+        let mut result = json!({"score":score,"side":job.side});
+        if !job.entry_candidate {
+            if current() && self.store.rule()? == job.rule {
+                self.evaluate_increase(&job, &score, plan, last_trade_time, increase, &mut result).await?;
+            } else {
+                result["status"] = json!("interrupted");
+            }
+            return self.store.finish_spike_evaluation(&job.id, &result);
+        }
+        result["target"] = json!(MIN_FIRST_ORDER_SCORE);
         let status = match (
             score.allows_entry(position),
             job.rule.continuation.auto_trade,
-            account_revision,
+            order,
         ) {
+            _ if job.entry_candidate && expired() => "timed-out",
             _ if !current() => "interrupted",
+            _ if score.market_state.is_none() => "unavailable",
             _ if position == BreakoutPosition::Lost => "breakout-lost",
             (false, ..) => "below-score",
-            _ if !job.entry_candidate => "evaluated",
             (_, false, _) => "disabled",
-            (_, _, None) => "no-account",
-            (_, _, Some(account_revision)) => {
+            (_, _, Ok(None)) => "no-account",
+            (_, _, Err(error)) => {
+                result["error"] = json!(error);
+                "failed"
+            }
+            (_, _, Ok(Some(order))) => {
+                let rule = job.rule.continuation;
+                let target_notional = rule.initial_order_notional(score.total);
+                result["plannedNotional"] = json!(target_notional);
                 let mut submitting = result.clone();
                 submitting["status"] = json!("submitting");
                 let guard = |claim: bool| {
+                    if expired() {
+                        return Err(ENTRY_DEADLINE_ERROR.into());
+                    }
+                    let quote = job.latest_quotes.read().unwrap().get(&job.contract.id).copied();
+                    if !fresh_entry_quote(quote, last_trade_time, job.reference_price, now_ms()) {
+                        return Err("最新行情已失效或价格已回落到参考价，跳过开仓。".to_owned());
+                    }
                     if current()
                         && self
                             .store
@@ -514,25 +665,28 @@ impl Evaluator {
                         Err("告警已过期或策略设置已变更。".to_owned())
                     }
                 };
+                let quote_result = wait_for_entry_quote(&job, last_trade_time).await;
                 let intent = OrderIntent {
                     strategy_id: MARKET_SPIKE_ID.into(),
                     strategy_name: MARKET_SPIKE_NAME.into(),
                     symbol: job.contract.id.clone(),
                     side: job.side,
                     leverage: 1,
-                    stop_loss_percent: job.rule.continuation.stop_loss_percent,
-                    take_profit_percent: job.rule.continuation.take_profit_percent,
-                    limit_exit_percent: job.rule.continuation.limit_exit_percent(),
+                    entry_budget: Some(EntryBudget { target_notional, max_round_notional: rule.max_round_notional }),
+                    spike_exit: Some(plan),
+                    stop_loss_percent: rule.stop_loss_percent,
+                    take_profit_percent: rule.take_profit_percent,
+                    limit_exit_percent: rule.limit_exit_percent(),
                     max_hold_seconds: 300,
                     note: score.order_note(),
                 };
-                match self
-                    .trader
-                    .submit_guarded(intent, account_revision, RoundOrder {
+                let submitted = match quote_result {
+                    Ok(()) => self.trader.submit_prepared_spike(intent, order, RoundOrder {
                         round_id: &job.round_id, signal_id: &job.id, increase: None,
-                    }, guard)
-                    .await
-                {
+                    }, guard).await,
+                    Err(error) => Err(error),
+                };
+                match submitted {
                     Ok(trade) => {
                         result["tradeId"] = trade["id"].clone();
                         if trade["status"] == "opening" {
@@ -544,7 +698,7 @@ impl Evaluator {
                     }
                     Err(error) => {
                         result["error"] = json!(error);
-                        "failed"
+                        if error == ENTRY_DEADLINE_ERROR { "timed-out" } else { "failed" }
                     }
                 }
             }
@@ -552,6 +706,88 @@ impl Evaluator {
         result["status"] = json!(status);
         self.store.finish_spike_evaluation(&job.id, &result)
     }
+
+    async fn evaluate_increase(
+        &self, job: &Evaluation, score: &Score, plan: SpikeExitPlan, last_trade_time: i64,
+        prepared: Option<PreparedIncrease>, result: &mut Value,
+    ) -> Result<()> {
+        result["status"] = json!("evaluated");
+        if !job.rule.continuation.auto_trade { return Ok(()); }
+        let Some(amount) = score.increase_notional(job.level, job.rule.continuation.initial_notional) else { return Ok(()); };
+        let Some(revision) = self.trader.auto_account_revision().await else { return Ok(()); };
+        let Some(id) = self.trader.spike_trade_id(&job.round_id).await.ok().flatten() else { return Ok(()); };
+        let Some(trade) = self.store.trade(&id)? else { return Ok(()); };
+        let rule = job.rule.continuation;
+        let cap = trade["maxRoundNotional"].as_f64().unwrap_or(rule.max_round_notional);
+        let target_notional = amount.min(cap - trade["notional"].as_f64().unwrap_or(cap));
+        if target_notional <= 0.0 { return Ok(()); }
+        result["tradeId"] = json!(id);
+        result["plannedNotional"] = json!(target_notional);
+        result["addition"] = json!(true);
+        let mut submitting = result.clone();
+        submitting["status"] = json!("submitting");
+        let guard = |claim: bool| {
+            if now_ms() >= job.trigger_time + SPIKE_DEADLINE_MS { return Err(ENTRY_DEADLINE_ERROR.into()); }
+            let quote = job.latest_quotes.read().unwrap().get(&job.contract.id).copied();
+            if !fresh_entry_quote(quote, last_trade_time, job.reference_price, now_ms()) {
+                return Err("最新行情已失效或价格已回落到参考价，跳过补仓。".into());
+            }
+            if *self.stop.borrow() || !self.store.allow_spike_order(&job.id, &job.owner, job.rule, now_ms(),
+                claim.then_some(&submitting)).map_err(|error| error.to_string())? {
+                return Err("告警已过期或策略设置已变更。".into());
+            }
+            Ok(())
+        };
+        let intent = OrderIntent {
+            strategy_id: MARKET_SPIKE_ID.into(), strategy_name: MARKET_SPIKE_NAME.into(),
+            symbol: job.contract.id.clone(), side: job.side, leverage: 1,
+            entry_budget: Some(EntryBudget { target_notional, max_round_notional: cap }), spike_exit: Some(plan),
+            stop_loss_percent: rule.stop_loss_percent, take_profit_percent: rule.take_profit_percent,
+            limit_exit_percent: rule.limit_exit_percent(), max_hold_seconds: 300, note: score.order_note(),
+        };
+        let submitted = match wait_for_entry_quote(job, last_trade_time).await {
+            Ok(()) => self.trader.submit_spike_increase(intent, revision, RoundOrder {
+                round_id: &job.round_id, signal_id: &job.id,
+                increase: Some(RoundIncrease { trade_id: &id, max_position_notional: cap }),
+            }, prepared, guard).await,
+            Err(error) => Err(error),
+        };
+        match submitted {
+            Ok(trade) => {
+                let latest = trade["orders"].as_array().and_then(|orders| orders.iter().find(|order| {
+                    order["kind"] == "add-entry" && order["spikeExit"]["level"] == job.level
+                }));
+                result["status"] = json!(if latest.is_some_and(|order| order["status"] == "filled") { "ordered" } else { "unknown" });
+            }
+            Err(error) => {
+                result["status"] = json!(if error == ENTRY_DEADLINE_ERROR { "timed-out" } else { "failed" });
+                result["error"] = json!(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_entry_quote(job: &Evaluation, observed_at: i64) -> std::result::Result<(), String> {
+    tokio::time::timeout_at(spike_deadline(job.trigger_time), async {
+        loop {
+            let quote = job.latest_quotes.read().unwrap().get(&job.contract.id).copied();
+            if quote.is_some_and(|quote| quote.time >= observed_at) {
+                return if fresh_entry_quote(quote, observed_at, job.reference_price, now_ms()) {
+                    Ok(())
+                } else {
+                    Err("最新行情已失效或价格已回落到参考价，跳过下单。".into())
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap_or_else(|_| Err(ENTRY_DEADLINE_ERROR.into()))
+}
+
+fn fresh_entry_quote(quote: Option<Sample>, observed_at: i64, reference: f64, now: i64) -> bool {
+    quote.is_some_and(|quote| quote.time >= observed_at
+        && (now - MAX_ENTRY_QUOTE_AGE_MS..=now + 5_000).contains(&quote.time)
+        && quote.price > reference)
 }
 
 async fn historical_market_state(
@@ -616,6 +852,16 @@ fn measure_market_state(rows: &[Value], start: i64, end: i64, baseline_percent: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_requires_a_recent_quote_at_or_after_the_breakout_observation() {
+        let quote = |time, price| Some(Sample { time, price });
+        assert!(fresh_entry_quote(quote(19_000, 101.0), 18_000, 100.0, 20_000));
+        assert!(!fresh_entry_quote(quote(17_000, 101.0), 18_000, 100.0, 20_000));
+        assert!(!fresh_entry_quote(quote(14_000, 101.0), 10_000, 100.0, 20_000));
+        assert!(!fresh_entry_quote(quote(19_000, 100.0), 18_000, 100.0, 20_000));
+        assert!(!fresh_entry_quote(None, 18_000, 100.0, 20_000));
+    }
     use crate::strategy::Sample;
 
     #[test]
@@ -757,6 +1003,36 @@ mod tests {
             BreakoutPosition::Held, FlowScore::new(1, 2, 75.0, 100.0, Side::Long, None));
         assert_eq!(score.total, 65);
         assert_eq!(json!(score)["marketState"], Value::Null);
+    }
+
+    #[test]
+    fn first_entry_requires_seventy_five_points_and_an_intact_breakout() {
+        let mut score = Score::calculate(None, TurnoverBonus::new(true, None),
+            BreakoutPosition::Held, FlowScore::new(1, 2, 75.0, 100.0, Side::Long, None));
+        score.total = 74;
+        assert!(!score.allows_entry(BreakoutPosition::Held));
+        score.total = 75;
+        assert!(score.allows_entry(BreakoutPosition::Held));
+        assert!(!score.allows_entry(BreakoutPosition::Lost));
+    }
+
+    #[test]
+    fn upgrade_sizing_uses_only_the_three_requested_scores_and_levels() {
+        let rows = market_state_bars(0.0, 4.0, 100.0);
+        let state = measure_market_state(&rows, 0, 2 * MINUTE_MS, 5.0);
+        let mut score = Score::calculate(state, TurnoverBonus::new(false, Some(11.0)),
+            BreakoutPosition::Half, FlowScore::new(1, 2, 0.0, 100.0, Side::Long, None));
+        assert_eq!(score.increase_notional(2, 10.0), Some(4.0));
+        assert!((score.increase_notional(4, 10.0).unwrap() - 200.0 / 70.0).abs() < 1e-12);
+        assert_eq!(score.increase_notional(1, 10.0), None);
+        assert_eq!(score.increase_notional(5, 10.0), None);
+        score.market_state.as_mut().unwrap().kind = MarketStateKind::Uptrend;
+        assert_eq!(score.increase_notional(2, 10.0), None);
+        score.breakout_points = 20;
+        assert_eq!(score.increase_notional(2, 10.0), Some(4.0));
+        score.market_state.as_mut().unwrap().points = 20;
+        score.turnover_points = 0;
+        assert_eq!(score.increase_notional(2, 10.0), None);
     }
 
     #[test]

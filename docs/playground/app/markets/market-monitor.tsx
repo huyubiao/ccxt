@@ -5,16 +5,16 @@ import { mergeAlertHistory, readSpikeRecords, retainSpikeRecords, saveSpikeRecor
 import { apiUrl } from "@/lib/basePath";
 import { getContractCoins, type MarketInstrument } from "@/lib/market-lookup";
 import {
-  DEFAULT_ALERT_OBSERVATION, DEFAULT_ALERT_PERCENT, DEFAULT_ALERT_SECONDS, DEFAULT_TURNOVER_MULTIPLE, MAX_ALERT_PERCENT, MAX_ALERT_SECONDS, MAX_TURNOVER_MULTIPLE,
+  ALERT_DEADLINE_MS, DEFAULT_ALERT_OBSERVATION, DEFAULT_ALERT_PERCENT, DEFAULT_ALERT_SECONDS, DEFAULT_TURNOVER_MULTIPLE, MAX_ALERT_PERCENT, MAX_ALERT_SECONDS, MAX_TURNOVER_MULTIPLE,
   MIN_ALERT_PERCENT, MIN_ALERT_SECONDS, MIN_TURNOVER_MULTIPLE,
-  clampAlertThreshold, clampTurnoverMultiple, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds,
-  recordPriceLevel, restoreAlertSeconds, restoreAlertThreshold, restoreTurnoverMultiple, settlePriceAlert, spikeKey,
+  clampAlertThreshold, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds, parseTurnoverMultiple,
+  recordPriceLevel, restoreAlertSeconds, restoreAlertThreshold, settlePriceAlert, spikeKey,
   type AlertObservationRule, type AlertTurnover, type AlertVolume,
   type LeveledPriceState, type PendingPriceAlert, type PriceAlertLevel, type SpikeIdentity, type SpikeRecord,
 } from "@/lib/price-alerts";
 import { createMarketSpikeEvent } from "@/lib/strategy-notification-events";
 import { useBackgroundMonitor } from "./use-background-monitor";
-import { defaultContinuationRule, type BackgroundRule } from "@/lib/background-monitor-types";
+import { defaultContinuationRule, MIN_INITIAL_NOTIONAL, type BackgroundRule } from "@/lib/background-monitor-types";
 import { tradingModeLabels } from "@/lib/trading-types";
 import AlertRecords from "./alert-records";
 import { useStrategyNotifications } from "./use-strategy-notifications";
@@ -76,9 +76,9 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const [observationInput, setObservationInput] = useState(() => observationInputs(DEFAULT_ALERT_OBSERVATION));
   const [lookbackInput, setLookbackInput] = useState(String(defaultContinuationRule.lookbackHours));
   const [baselineInput, setBaselineInput] = useState(String(defaultContinuationRule.maxRangePercent));
-  const [spikeStopInput, setSpikeStopInput] = useState(String(defaultContinuationRule.stopLossPercent));
-  const [spikeTakeInput, setSpikeTakeInput] = useState(String(defaultContinuationRule.takeProfitPercent));
-  const [invalid, setInvalid] = useState<"up" | "seconds" | "turnover" | "observation" | null>(null);
+  const [initialNotionalInput, setInitialNotionalInput] = useState(String(defaultContinuationRule.initialNotional));
+  const [maxRoundNotionalInput, setMaxRoundNotionalInput] = useState(String(defaultContinuationRule.maxRoundNotional));
+  const [invalid, setInvalid] = useState<"up" | "seconds" | null>(null);
   const [spikes, setSpikes] = useState<SpikeRecord[]>([]);
   const [recordsReady, setRecordsReady] = useState(false);
   const background = useBackgroundMonitor();
@@ -114,6 +114,8 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     maxRangePercent: storedContinuation.maxRangePercent ?? defaultContinuationRule.maxRangePercent,
     stopLossPercent: storedContinuation.stopLossPercent ?? defaultContinuationRule.stopLossPercent,
     takeProfitPercent: storedContinuation.takeProfitPercent ?? defaultContinuationRule.takeProfitPercent,
+    initialNotional: storedContinuation.initialNotional ?? defaultContinuationRule.initialNotional,
+    maxRoundNotional: storedContinuation.maxRoundNotional ?? defaultContinuationRule.maxRoundNotional,
   };
   const tradingMode = trading.data?.mode ?? "off";
   const serverSpikes = background.data?.spikes;
@@ -133,17 +135,19 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   }, [storedUp, storedSeconds, storedMultiple]);
 
   useEffect(() => {
-    const rule = parseAlertObservation(storedMinutes, storedObservationUp);
-    if (rule) setObservationInput(observationInputs(rule));
+    if (storedMinutes === undefined && storedObservationUp === undefined) return;
+    setObservationInput(observationInputs(parseAlertObservation(storedMinutes, storedObservationUp)));
   }, [storedMinutes, storedObservationUp]);
 
   useEffect(() => {
     setLookbackInput(String(continuation.lookbackHours));
     setBaselineInput(String(continuation.maxRangePercent));
-    setSpikeStopInput(String(continuation.stopLossPercent));
-    setSpikeTakeInput(String(continuation.takeProfitPercent));
-  }, [continuation.lookbackHours, continuation.maxRangePercent,
-    continuation.stopLossPercent, continuation.takeProfitPercent]);
+  }, [continuation.lookbackHours, continuation.maxRangePercent]);
+
+  useEffect(() => {
+    setInitialNotionalInput(String(continuation.initialNotional));
+    setMaxRoundNotionalInput(String(continuation.maxRoundNotional));
+  }, [continuation.initialNotional, continuation.maxRoundNotional]);
 
   useLayoutEffect(() => {
     activeSymbols.current = symbols;
@@ -171,20 +175,16 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         setSeconds(savedSeconds);
         setSecondsInput(String(savedSeconds));
       }
-      const savedMultiple = restoreTurnoverMultiple(localStorage.getItem(TURNOVER_STORAGE_KEY) ?? "");
-      if (savedMultiple !== null) {
-        activeRule.current.turnoverMultiple = savedMultiple;
-        setTurnoverMultiple(savedMultiple);
-        setTurnoverInput(String(savedMultiple));
-      }
+      const savedMultiple = parseTurnoverMultiple(localStorage.getItem(TURNOVER_STORAGE_KEY));
+      activeRule.current.turnoverMultiple = savedMultiple;
+      setTurnoverMultiple(savedMultiple);
+      setTurnoverInput(String(savedMultiple));
       setEnabled(localStorage.getItem(ENABLED_STORAGE_KEY) === "true");
       const savedObservation = JSON.parse(localStorage.getItem(OBSERVATION_STORAGE_KEY) ?? "null");
       const observation = parseAlertObservation(savedObservation?.minutes, savedObservation?.upPercent);
-      if (observation) {
-        activeRule.current.observation = observation;
-        setObservation(observation);
-        setObservationInput(observationInputs(observation));
-      }
+      activeRule.current.observation = observation;
+      setObservation(observation);
+      setObservationInput(observationInputs(observation));
     } catch {
       // Monitoring remains available without browser storage.
     }
@@ -224,9 +224,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       const params = new URLSearchParams({
         symbol: record.symbol, seconds: String(record.seconds), time: String(record.time), view: "turnover",
       });
-      const response = await fetch(apiUrl(`/api/markets/alert-context?${params}`), {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
-      });
+      const response = await fetch(apiUrl(`/api/markets/alert-context?${params}`), { signal });
       if (!response.ok) throw new Error("Alert data unavailable.");
       return response.json();
     }
@@ -271,7 +269,12 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         return;
       }
       const signal = turnoverScope.signal;
-      const data = await fetchTurnover(record, signal).catch(() => null);
+      const deadline = record.time + ALERT_DEADLINE_MS;
+      const remaining = deadline - Date.now();
+      const timeout = AbortSignal.timeout(Math.max(0, remaining));
+      const data = remaining > 0
+        ? await fetchTurnover(record, AbortSignal.any([signal, timeout])).catch(() => null)
+        : null;
       if (lifecycle.signal.aborted || signal.aborted) return;
       syncRule();
       if (signal.aborted) return;
@@ -281,10 +284,11 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       }
       const multiple = data ? getTurnoverMultiple(data) : null;
       const volume = data ? { ...data, multiple } : undefined;
-      const confirmedVolume = volume && multiple !== null && multiple >= record.requiredMultiple ? volume : null;
+      const expired = timeout.aborted || Date.now() >= deadline;
+      const confirmedVolume = !expired && volume && multiple !== null && multiple >= record.requiredMultiple ? volume : null;
       const result: SpikeRecord = {
         ...record,
-        status: confirmedVolume ? "alerted" : multiple === null ? "unavailable" : "below-threshold",
+        status: expired ? "timed-out" : confirmedVolume ? "alerted" : multiple === null ? "unavailable" : "below-threshold",
         volume,
       };
       setSpikes((current) => current.map((row) => row === record ? result : row));
@@ -475,14 +479,10 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
 
   function saveContinuation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const stopInput = spikeStopInput || String(defaultContinuationRule.stopLossPercent);
-    const takeInput = spikeTakeInput || String(defaultContinuationRule.takeProfitPercent);
-    setSpikeStopInput(stopInput);
-    setSpikeTakeInput(takeInput);
     saveServerRule({ continuation: {
       ...continuation, lookbackHours: Number(lookbackInput),
       maxRangePercent: Number(baselineInput),
-      stopLossPercent: Number(stopInput), takeProfitPercent: Number(takeInput),
+      initialNotional: Number(initialNotionalInput), maxRoundNotional: Number(maxRoundNotionalInput),
     } });
   }
 
@@ -501,12 +501,15 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   }
 
   function normalizeTurnoverInput() {
-    const multiple = clampTurnoverMultiple(turnoverInput);
-    if (multiple !== null) {
-      setTurnoverInput(String(multiple));
-      setInvalid((current) => current === "turnover" ? null : current);
-    }
+    const multiple = parseTurnoverMultiple(turnoverInput);
+    setTurnoverInput(String(multiple));
     return multiple;
+  }
+
+  function normalizeObservationInputs() {
+    const rule = parseAlertObservation(observationInput.minutes, observationInput.upPercent);
+    setObservationInput(observationInputs(rule));
+    return rule;
   }
 
   function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -514,11 +517,9 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     const up = normalizeThreshold();
     const nextSeconds = parseAlertSeconds(secondsInput);
     const nextMultiple = normalizeTurnoverInput();
-    const nextObservation = parseAlertObservation(observationInput.minutes, observationInput.upPercent);
-    const error = nextSeconds === null ? "seconds" : up === null ? "up"
-      : nextMultiple === null ? "turnover" : nextObservation === null ? "observation" : null;
-    setInvalid(error);
-    if (up === null || nextSeconds === null || nextMultiple === null || nextObservation === null) return;
+    const nextObservation = normalizeObservationInputs();
+    setInvalid(nextSeconds === null ? "seconds" : up === null ? "up" : null);
+    if (up === null || nextSeconds === null) return;
     const next = { up, seconds: nextSeconds, turnoverMultiple: nextMultiple, observation: nextObservation };
     if (server) {
       saveServerRule(next);
@@ -529,7 +530,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     setSeconds(nextSeconds);
     setTurnoverMultiple(nextMultiple);
     setObservation(nextObservation);
-    setObservationInput(observationInputs(nextObservation));
     try {
       localStorage.setItem(DIRECTION_STORAGE_KEY, JSON.stringify({ up }));
       localStorage.setItem(WINDOW_STORAGE_KEY, String(nextSeconds));
@@ -576,15 +576,15 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <label htmlFor="alert-observation-minutes">观察期窗口（分钟）</label>
             <input id="alert-observation-minutes" inputMode="numeric" value={observationInput.minutes}
               onChange={(event) => setObservationInput({ ...observationInput, minutes: event.target.value })}
-              aria-invalid={invalid === "observation"} aria-describedby="alert-observation-help" />
+              onBlur={normalizeObservationInputs} aria-describedby="alert-observation-help" />
             <label htmlFor="alert-observation-up">观察期上涨幅度（%）</label>
             <input id="alert-observation-up" inputMode="decimal" value={observationInput.upPercent}
               onChange={(event) => setObservationInput({ ...observationInput, upPercent: event.target.value })}
-              aria-invalid={invalid === "observation"} aria-describedby="alert-observation-help" />
+              onBlur={normalizeObservationInputs} aria-describedby="alert-observation-help" />
             <label htmlFor="alert-turnover-multiple">告警成交额倍数（{MIN_TURNOVER_MULTIPLE}–{MAX_TURNOVER_MULTIPLE} 倍）</label>
             <input id="alert-turnover-multiple" inputMode="decimal" value={turnoverInput} onChange={(event) => setTurnoverInput(event.target.value)}
               onBlur={normalizeTurnoverInput}
-              aria-invalid={invalid === "turnover"} aria-describedby="alert-turnover-help alert-turnover-baseline" />
+              aria-describedby="alert-turnover-help alert-turnover-baseline" />
             <button type="submit" disabled={!canEdit}>保存设置</button>
             <button type="button" disabled={!canEdit || (!strategyNotify && dingTalkConfig === "checking")}
               aria-describedby="market-spike-dingtalk-status" onClick={toggleDingTalkNotifications}>
@@ -599,8 +599,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           </p>
           {invalid === "seconds" && <p role="alert">请输入 {MIN_ALERT_SECONDS} 至 {MAX_ALERT_SECONDS} 之间的整数秒数。</p>}
           {invalid === "up" && <p role="alert">请输入有效的上涨幅度。</p>}
-          {invalid === "turnover" && <p role="alert">请输入有效的成交额倍数。</p>}
-          {invalid === "observation" && <p role="alert">观察期请填写正整数分钟，观察期上涨幅度请填写大于 0% 且不超过 100% 的数值。</p>}
           <div className={styles.monitorHelp}>
             <p><strong>首次触发窗口</strong> <span id="alert-window-help">填 30 就看最近 30 秒内的涨幅，并统计这 30 秒的成交额。</span></p>
             <p><strong>升级观察</strong> <span id="alert-observation-help">从首次告警确认时开始计时，涨幅达到下一级时升级并重新计时。到期或价格回落到原始参考价及以下时结束本轮。</span></p>
@@ -632,43 +630,36 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             </label>}
           </div>
           {server && <form className={styles.monitorForm} onSubmit={saveContinuation}>
+            <label htmlFor="spike-initial-notional">首投金额（USDT）</label>
+            <input id="spike-initial-notional" type="number" min={MIN_INITIAL_NOTIONAL} step="any" required value={initialNotionalInput}
+              onChange={(event) => setInitialNotionalInput(event.target.value)} aria-describedby="spike-order-budget-help" />
+            <label htmlFor="spike-max-round-notional">最高投入金额（USDT）</label>
+            <input id="spike-max-round-notional" type="number" min={Math.max(MIN_INITIAL_NOTIONAL, Number(initialNotionalInput))}
+              step="any" required value={maxRoundNotionalInput}
+              onChange={(event) => setMaxRoundNotionalInput(event.target.value)} aria-describedby="spike-order-budget-help" />
             <label htmlFor="spike-lookback-hours">异动前回看窗口（小时）</label>
             <input id="spike-lookback-hours" type="number" min={1} max={4_294_967_295} step={1} required value={lookbackInput}
               onChange={(event) => setLookbackInput(event.target.value)} />
             <label htmlFor="spike-range-baseline">振幅基准（%）</label>
             <input id="spike-range-baseline" type="number" min={0} max={50} step="any" required value={baselineInput}
               onChange={(event) => setBaselineInput(event.target.value)} />
-            <label htmlFor="spike-stop-loss">新开仓止损（%）</label>
-            <input id="spike-stop-loss" type="number" min={0.1} max={20} step="any" value={spikeStopInput}
-              onChange={(event) => setSpikeStopInput(event.target.value)}
-              onBlur={({ currentTarget }) => {
-                if (currentTarget.value === "" && !currentTarget.validity.badInput) {
-                  setSpikeStopInput(String(defaultContinuationRule.stopLossPercent));
-                }
-              }} />
-            <label htmlFor="spike-take-profit">新开仓止盈（%）</label>
-            <input id="spike-take-profit" type="number" min={0.1} max={50} step="any" value={spikeTakeInput}
-              onChange={(event) => setSpikeTakeInput(event.target.value)}
-              onBlur={({ currentTarget }) => {
-                if (currentTarget.value === "" && !currentTarget.validity.badInput) {
-                  setSpikeTakeInput(String(defaultContinuationRule.takeProfitPercent));
-                }
-              }} />
-            <button type="submit" disabled={!canEdit}>保存评分与保护设置</button>
+            <button type="submit" disabled={!canEdit}>保存自动下单设置</button>
           </form>}
           {server && !trading.data?.enabled && <p>连接「账号设置」中的币安模拟盘或实盘后可启用自动下单。</p>}
           {background.mode === "browser" && <p>自动下单由本地后台监控执行。</p>}
           <div className={styles.monitorHelp}>
             <p><strong>告警后走势评估（35 分）</strong> 门槛价为本条告警的实际触发价。观察触发后 5 秒，结合最低成交价和最后一笔成交价判断。</p>
             <p>突破后站稳得 35 分，回吐后收复得 30 分；最后一笔保留至少四分之三突破幅度得 20 分，至少一半得 15 分，不到一半但仍在参考价突破侧得 5 分。回到或越过参考价得 0 分并跳过下单。</p>
-            <p><strong>同向主动成交 + 订单簿深度（30 分）</strong> 首次告警统计“参考价最后一次出现”到“告警触发”之间的成交。后续升级统计“上一次告警”到“本次告警”之间的成交。上涨取主动买入占比，下跌取主动卖出占比。占比达到 51%、55%、60%、65%、70%、75% 分别得 5、10、15、20、25、30 分，低于 51% 得 0 分。</p>
-            <p>告警确认时请求买卖两侧各最多 1000 档深度快照，按 USDT 挂单金额计算同向占比，上涨取买盘，下跌取卖盘。达到 60%、65%、70%、75%、80% 分别补充 5、10、15、20、25 分，低于 60% 或快照不可用时得 0 分。两项相加封顶 30 分。</p>
             <p><strong>异动前行情状态（35 分）</strong> 回看首报异动窗口之前 {continuation.lookbackHours} 小时的完整 1 分钟 K 线，振幅基准为 {continuation.maxRangePercent}%。横盘与上升趋势取较高分，同分取横盘。升级沿用首报结果，订单备注显示所选类型。</p>
             <p><strong>异动前横盘</strong> 以（最高价 − 最低价）÷ 最低价计算振幅。振幅不超过基准的 1、1.1、1.2、1.35、1.6、2、3 倍时，依次可得 35、30、25、20、15、10、5 分，取满足条件的最高档。</p>
             <p><strong>异动前上升趋势</strong> 以首根开盘价为基准计算末根收盘涨幅和最高涨幅。收盘涨幅须为非负数，且不超过振幅基准的 0.25、0.35、0.5、0.7、1、1.4、2 倍。各档最高涨幅同时不得超过收盘涨幅的 1.005、1.01、1.01、1.015、1.035、1.06、1.1 倍。两项同时满足时，依次可得 35、30、25、20、15、10、5 分，取最高档。</p>
+            <p><strong>同向主动成交 + 订单簿深度（30 分）</strong> 首次告警统计“参考价最后一次出现”到“告警触发”之间的成交。后续升级统计“上一次告警”到“本次告警”之间的成交。上涨取主动买入占比，下跌取主动卖出占比。占比达到 51%、55%、60%、65%、70%、75% 分别得 5、10、15、20、25、30 分，低于 51% 得 0 分。</p>
+            <p>告警确认时请求买卖两侧各最多 1000 档深度快照，按 USDT 挂单金额计算同向占比，上涨取买盘，下跌取卖盘。达到 60%、65%、70%、75%、80% 分别补充 5、10、15、20、25 分，低于 60% 或快照不可用时得 0 分。两项相加封顶 30 分。</p>
             <p><strong>告警成交额额外加分（最多 20 分）</strong> 首报成交额倍数严格超过 100、200、400、700、1000 倍分别加 3、5、10、15、20 分。升级区间成交额除以上一次告警成交额，严格超过 5、10、20、50、100 倍分别加 3、5、10、15、20 分。</p>
-            <p>基础满分 100 分，含成交额奖励最高 120 分。首次确认告警后评估开仓，总分 ≥ 80 且开启自动下单时，以 1 倍杠杆提交币安允许的最小市价单做多。首次信号有效期 45 秒。</p>
-            <p>开仓成交后，后台以实际成交均价为基准，先挂标记价止损 {continuation.stopLossPercent}% 和止盈 {continuation.takeProfitPercent}%，再在止盈距离的 75% 处挂限价平多或平空。价格按合约步长校准。最长持仓 5 分钟，到期自动撤单并市价平仓。</p>
+            <p>基础满分 100 分，含成交额奖励最高 120 分。首报总分达到 75 分且开启自动下单时，可按评分金额以 1 倍杠杆市价做多。告警确认和开仓提交均须在价格触发后 6 秒内完成。</p>
+            <p id="spike-order-budget-help">首投最低 5 USDT，最高投入金额须不低于首投金额。75 分按首投金额计算，每多 1 分增加首投金额的 2%，最高为本轮最高投入金额。订单数量按标记价估算，还受单笔风控上限约束。预算内达不到交易所最小下单要求时跳过。</p>
+            <p>同轮实盘或模拟盘仓位只在升级至 2–4 级时按评分补仓。横盘要求异动前行情至少 20 分、走势至少 15 分；上升趋势两项各至少 20 分。首仓和补仓共享本轮最高投入金额。</p>
+            <p>每批成交按告警后 5 秒最低价的 98% 挂标记价止损。数量可拆分时，将 30% 挂在下一级告警价止盈。升级后，取得本级 5 秒最低价即尝试将低级别旧仓的止损抬到本级初始止损价。首仓开仓满 5 分钟后撤单并市价平仓。</p>
           </div>
         </section>
         <AlertRecords records={history} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />

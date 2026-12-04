@@ -1,16 +1,27 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
 pub const MIN_WINDOW_SECONDS: u32 = 10;
 pub const MAX_WINDOW_SECONDS: u32 = 300;
 pub const MARKET_SPIKE_ID: &str = "market-spike";
 pub const MARKET_SPIKE_NAME: &str = "异动上涨监控策略";
+pub const MIN_FIRST_ORDER_SCORE: u8 = 75;
+pub(crate) const SPIKE_DEADLINE_MS: i64 = 6_000;
+const MIN_INITIAL_NOTIONAL: f64 = 5.0;
 const MIN_PERCENT: f64 = 2.0;
 const MAX_PERCENT: f64 = 100.0;
 const MIN_TURNOVER_MULTIPLE: f64 = 2.0;
 const MAX_TURNOVER_MULTIPLE: f64 = 100.0;
+const MAX_RANGE_PERCENT: f64 = 50.0;
 const BASELINE_MINUTES: usize = 60;
+
+pub(crate) fn spike_deadline(trigger: i64) -> tokio::time::Instant {
+    let remaining = (trigger + SPIKE_DEADLINE_MS - crate::now_ms()).max(0) as u64;
+    tokio::time::Instant::now() + Duration::from_millis(remaining)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -57,13 +68,16 @@ pub struct ContinuationRule {
     pub turnover_multiple: f64,
     pub stop_loss_percent: f64,
     pub take_profit_percent: f64,
+    pub initial_notional: f64,
+    pub max_round_notional: f64,
 }
 
 impl Default for ContinuationRule {
     fn default() -> Self {
         Self {
-            auto_trade: false, lookback_hours: 24, max_range_percent: 5.0, turnover_multiple: 5.0,
+            auto_trade: false, lookback_hours: 12, max_range_percent: 5.0, turnover_multiple: 5.0,
             stop_loss_percent: 1.0, take_profit_percent: 1.0,
+            initial_notional: MIN_INITIAL_NOTIONAL, max_round_notional: 20.0,
         }
     }
 }
@@ -72,28 +86,57 @@ impl ContinuationRule {
     pub fn limit_exit_percent(self) -> f64 {
         self.take_profit_percent * 0.75
     }
+
+    pub fn initial_order_notional(self, score: u8) -> f64 {
+        let points_above_minimum = f64::from(score.saturating_sub(MIN_FIRST_ORDER_SCORE));
+        (self.initial_notional * (1.0 + points_above_minimum / 50.0)).min(self.max_round_notional)
+    }
 }
 
 impl Rule {
+    pub fn from_settings(mut value: Value) -> serde_json::Result<Self> {
+        if let Some(settings) = value.as_object_mut() {
+            let defaults = Self::default();
+            let valid_period = |value: &Value| value.as_u64().is_some_and(|period| (1..=u64::from(u32::MAX)).contains(&period));
+            default_setting(settings, "turnoverMultiple", json!(defaults.turnover_multiple), |value| {
+                value.as_f64().is_some_and(|multiple| (MIN_TURNOVER_MULTIPLE..=MAX_TURNOVER_MULTIPLE).contains(&multiple))
+            });
+            if let Some(observation) = settings.get_mut("observation").and_then(Value::as_object_mut) {
+                default_setting(observation, "minutes", json!(defaults.observation.minutes), valid_period);
+                default_setting(observation, "upPercent", json!(defaults.observation.up_percent), |value| {
+                    value.as_f64().is_some_and(|percent| percent > 0.0 && percent <= MAX_PERCENT)
+                });
+            }
+            if let Some(continuation) = settings.get_mut("continuation").and_then(Value::as_object_mut) {
+                default_setting(continuation, "lookbackHours", json!(defaults.continuation.lookback_hours), valid_period);
+                default_setting(continuation, "maxRangePercent", json!(defaults.continuation.max_range_percent), |value| {
+                    value.as_f64().is_some_and(|percent| (0.0..=MAX_RANGE_PERCENT).contains(&percent))
+                });
+            }
+        }
+        serde_json::from_value(value)
+    }
+
     pub fn is_valid(self) -> bool {
         (MIN_PERCENT..=MAX_PERCENT).contains(&self.up)
             && (MIN_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(&self.seconds)
             && (MIN_TURNOVER_MULTIPLE..=MAX_TURNOVER_MULTIPLE).contains(&self.turnover_multiple)
             && self.observation.is_valid()
             && self.continuation.lookback_hours >= 1
-            && (0.0..=50.0).contains(&self.continuation.max_range_percent)
+            && (0.0..=MAX_RANGE_PERCENT).contains(&self.continuation.max_range_percent)
             && self.continuation.turnover_multiple.is_finite()
             && self.continuation.turnover_multiple >= 1.0
             && (0.1..=20.0).contains(&self.continuation.stop_loss_percent)
             && (0.1..=50.0).contains(&self.continuation.take_profit_percent)
+            && self.continuation.initial_notional.is_finite()
+            && self.continuation.initial_notional >= MIN_INITIAL_NOTIONAL
+            && self.continuation.max_round_notional.is_finite()
+            && self.continuation.max_round_notional >= self.continuation.initial_notional
     }
 
     pub fn restore_saved(mut self) -> Self {
         self.up = self.up.clamp(MIN_PERCENT, MAX_PERCENT);
         self.seconds = self.seconds.max(MIN_WINDOW_SECONDS);
-        self.turnover_multiple = self
-            .turnover_multiple
-            .clamp(MIN_TURNOVER_MULTIPLE, MAX_TURNOVER_MULTIPLE);
         self
     }
 }
@@ -105,10 +148,17 @@ impl Default for Rule {
             notify: false,
             up: 5.0,
             seconds: 30,
-            turnover_multiple: 3.0,
+            turnover_multiple: 5.0,
             observation: ObservationRule::default(),
             continuation: ContinuationRule::default(),
         }
+    }
+}
+
+fn default_setting(settings: &mut Map<String, Value>, key: &str, fallback: Value, is_valid: impl FnOnce(&Value) -> bool) {
+    let value = settings.entry(key).or_insert(Value::Null);
+    if !is_valid(value) {
+        *value = fallback;
     }
 }
 
@@ -130,6 +180,14 @@ pub struct Move {
     pub sample: Sample,
     pub change: f64,
     pub observation_minutes: Option<u32>,
+}
+
+impl Move {
+    pub fn next_alert_price(self, observation: ObservationRule) -> f64 {
+        let log_step = (observation.up_percent / 100.0).ln_1p();
+        let next_band = reached_band(self.original_reference, self.sample.price, log_step).saturating_add(1);
+        self.original_reference * (log_step * f64::from(next_band)).exp()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -366,6 +424,42 @@ fn first_move(original_reference: f64, sample: Sample, threshold: f64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_exit_target_uses_the_next_unreached_observation_band() {
+        let rule = ObservationRule::default();
+        let first = first_move(100.0, sample(1000, 105.0), 5.0).unwrap();
+        assert!((first.next_alert_price(rule) - 106.09).abs() < 1e-8);
+        let mut series = Series::new(first, rule, Volume::new(Some(100.0), Some(10.0)), 1001);
+        let upgrade = series.upgrade(sample(2000, 110.0), rule).unwrap();
+        assert!((upgrade.next_alert_price(rule) - 112.550881).abs() < 1e-8);
+    }
+
+    #[test]
+    fn initial_order_sizes_grow_per_point_and_respect_the_round_cap() {
+        let mut rule = ContinuationRule { initial_notional: 10.0, ..ContinuationRule::default() };
+        for (score, expected) in [
+            (75, 10.0), (76, 10.2), (79, 10.8), (80, 11.0), (83, 11.6),
+            (99, 14.8), (100, 15.0), (101, 15.2), (120, 19.0),
+        ] {
+            assert!((rule.initial_order_notional(score) - expected).abs() < 1e-10, "score {score}");
+        }
+        rule.max_round_notional = 12.5;
+        assert_eq!(rule.initial_order_notional(95), 12.5);
+        assert_eq!(rule.initial_order_notional(120), 12.5);
+    }
+
+    #[test]
+    fn investment_settings_validate_the_first_amount_and_round_cap() {
+        let mut rule = Rule::default();
+        rule.continuation.initial_notional = 4.99;
+        assert!(!rule.is_valid());
+        rule.continuation.initial_notional = 5.0;
+        rule.continuation.max_round_notional = 4.99;
+        assert!(!rule.is_valid());
+        rule.continuation.max_round_notional = 5.0;
+        assert!(rule.is_valid());
+    }
 
     #[test]
     fn rule_validates_percentage_and_turnover_limits_inclusively() {

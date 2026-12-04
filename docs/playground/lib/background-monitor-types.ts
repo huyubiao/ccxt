@@ -1,17 +1,26 @@
-import type { AlertMarketContext, AlertObservationRule, SpikeRecord } from "./price-alerts";
+import { isMonitorPeriod, monitorNumberOrDefault, type AlertMarketContext, type AlertObservationRule, type SpikeRecord } from "./price-alerts";
 import type { StrategyNotificationEvent } from "./strategy-notification-events";
 import type { AutoOrderRequest, AutoOrderWatch } from "./auto-order";
 import type { TradeSide } from "./trading-types";
 
+export const MIN_INITIAL_NOTIONAL = 5;
 export const defaultContinuationRule = {
-  autoTrade: false, lookbackHours: 24, maxRangePercent: 5, turnoverMultiple: 5,
+  autoTrade: false, lookbackHours: 12, maxRangePercent: 5, turnoverMultiple: 5,
   stopLossPercent: 1, takeProfitPercent: 1,
+  initialNotional: MIN_INITIAL_NOTIONAL, maxRoundNotional: 20,
 };
 
 export type ContinuationRule = typeof defaultContinuationRule;
+export function parseMarketStateSettings(lookback: unknown, baseline: unknown) {
+  return {
+    lookbackHours: monitorNumberOrDefault(lookback, defaultContinuationRule.lookbackHours, isMonitorPeriod),
+    maxRangePercent: monitorNumberOrDefault(baseline, defaultContinuationRule.maxRangePercent, (value) => value >= 0 && value <= 50),
+  };
+}
+
 export type ContinuationResult = {
   status: "pending" | "submitting" | "ordered" | "below-score" | "disabled" | "no-account" |
-    "unavailable" | "flow-unavailable" | "evaluated" | "observation-unavailable" | "breakout-lost" | "queue-skipped" | "interrupted" | "unknown" | "failed";
+    "unavailable" | "flow-unavailable" | "evaluated" | "observation-unavailable" | "breakout-lost" | "queue-skipped" | "interrupted" | "timed-out" | "unknown" | "failed";
   score?: {
     total: number;
     pricePoints: number;
@@ -62,6 +71,9 @@ export type ContinuationResult = {
   });
   side?: TradeSide;
   target?: number;
+  plannedNotional?: number;
+  addition?: boolean;
+  protectionError?: string;
   tradeId?: string;
   error?: string;
 };
@@ -87,6 +99,7 @@ export type BackgroundAlert = Extract<StrategyNotificationEvent, { kind: "market
   context?: AlertMarketContext | "request-failed" | "queue-skipped";
   continuation?: ContinuationResult;
   breakoutObservation?: BreakoutObservation;
+  protectionError?: string;
 };
 export type BackgroundRule = {
   enabled: boolean;

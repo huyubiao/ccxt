@@ -4,6 +4,7 @@ mod liquidation;
 mod markets;
 mod monitor;
 mod notifications;
+mod recent_trades;
 mod research;
 mod routes;
 mod spike_trade;

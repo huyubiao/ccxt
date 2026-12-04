@@ -10,6 +10,7 @@ export const spikeStatusLabels: Record<SpikeRecord["status"], string> = {
   upgraded: "成交额已达标，告警已升级",
   "below-threshold": "成交额未达标",
   unavailable: "成交额数据不足或查询失败",
+  "timed-out": "告警确认超时（6 秒）",
   skipped: "队列已满，未核验",
   interrupted: "核验已中断",
 };
@@ -19,6 +20,7 @@ export type AlertHistoryRow = SpikeRecord & {
   legacyMultiple?: number | null;
   continuation?: ContinuationResult;
   breakoutObservation?: BreakoutObservation;
+  protectionError?: string;
 };
 
 export function mergeAlertHistory(
@@ -35,7 +37,8 @@ export function mergeAlertHistory(
       ? { ...row, volume: row.volume ?? confirmedRow.volume, legacyMultiple: confirmedRow.legacyMultiple,
         originalReference: row.originalReference ?? confirmedRow.originalReference,
         observationMinutes: row.observationMinutes ?? confirmedRow.observationMinutes,
-        roundId: confirmedRow.roundId, continuation: confirmedRow.continuation, breakoutObservation: confirmedRow.breakoutObservation }
+        roundId: confirmedRow.roundId, continuation: confirmedRow.continuation, breakoutObservation: confirmedRow.breakoutObservation,
+        protectionError: confirmedRow.protectionError }
       : row);
   }
   return [...rows.values()].sort((a, b) => b.time - a.time).slice(0, SPIKE_RECORD_LIMIT);

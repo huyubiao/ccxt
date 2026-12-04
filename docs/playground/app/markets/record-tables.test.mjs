@@ -35,8 +35,16 @@ const { default: TradeRecords, PositionControls } = await import("./trade-record
 const { default: BinanceSettings } = await import("./binance-settings.tsx");
 const { default: StrategyRuntimeStatus } = await import("./strategy-runtime-status.tsx");
 const { mergeAlertHistory } = await import("../../lib/alert-history.ts");
+const { parseMarketStateSettings } = await import("../../lib/background-monitor-types.ts");
 const { tradeExecution } = await import("../../lib/trading-types.ts");
 hooks.deregister();
+
+test("market state settings default invalid or blank inputs and preserve valid bounds", () => {
+  assert.deepEqual(parseMarketStateSettings("", ""), { lookbackHours: 12, maxRangePercent: 5 });
+  assert.deepEqual(parseMarketStateSettings("2.5", "0"), { lookbackHours: 12, maxRangePercent: 0 });
+  assert.deepEqual(parseMarketStateSettings("18", "50.01"), { lookbackHours: 18, maxRangePercent: 5 });
+  assert.deepEqual(parseMarketStateSettings("4294967295", "50"), { lookbackHours: 4_294_967_295, maxRangePercent: 50 });
+});
 
 const runtime = {
   health: { state: "online", lastResponse: 2000 },
@@ -103,6 +111,29 @@ for (const [label, Component, props, columns] of cases) {
     if (columns[0] === "全选") assert.match(html, /<input[^>]*disabled=""[^>]*>/);
   });
 }
+
+test("alert and entry timeouts are reported separately in the alert records", () => {
+  const spike = { symbol: "BTCUSDT", level: 1, time: 1, price: 105, previous: 100, change: 5, threshold: 5,
+    seconds: 30, requiredMultiple: 5, status: "alerted" };
+  const records = mergeAlertHistory([], [{ ...spike, time: 2, status: "timed-out" }, spike], [{
+    event: { ...spike, continuation: { status: "timed-out", error: "价格触发后 6 秒内未能提交订单。" } },
+  }]);
+  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.match(html, /告警确认超时（6 秒）/);
+  assert.match(html, /开仓超时（6 秒）/);
+  assert.match(html, /价格触发后 6 秒内未能提交订单/);
+});
+
+test("an upgrade can report a stop replacement error independently of scoring", () => {
+  const spike = { symbol: "BTCUSDT", level: 2, time: 2, price: 109, previous: 106, change: 3,
+    threshold: 3, seconds: 30, requiredMultiple: 5, status: "alerted" };
+  const records = mergeAlertHistory([], [spike], [{ event: { ...spike,
+    continuation: { status: "queue-skipped" }, protectionError: "交易所未确认新止损单",
+  } }]);
+  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.match(html, /评分队列已满/);
+  assert.match(html, /更新旧仓止损失败 · 交易所未确认新止损单/);
+});
 
 test("a scored alert shows the submitted direction, the three actual weights, and the breakout observation", () => {
   const spike = { symbol: "BTCUSDT", level: 1, time: 1, price: 95, previous: 100, change: -5, threshold: -5,

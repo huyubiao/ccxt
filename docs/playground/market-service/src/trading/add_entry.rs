@@ -1,4 +1,3 @@
-use ccxt_pro::exchange::ExchangeRuntime;
 use ccxt_pro::runtime::call_typed;
 use ccxt_pro::Value as ExchangeValue;
 use serde_json::{json, Value};
@@ -15,8 +14,16 @@ use crate::now_ms;
 
 const ADD_ENTRY: &str = "add-entry";
 
+pub(crate) struct PreparedIncrease {
+    revision: uuid::Uuid,
+    trade_id: String,
+    orders: Vec<super::TradeOrder>,
+    market: Value,
+    checked_at: i64,
+}
+
 impl Trade {
-    fn pending_increase(&self) -> Option<usize> {
+    pub(super) fn pending_increase(&self) -> Option<usize> {
         self.orders
             .iter()
             .position(|order| order.kind == ADD_ENTRY && order.status == "placed")
@@ -36,6 +43,38 @@ impl Trade {
 }
 
 impl Trader {
+    pub(crate) async fn prepare_spike_increase(&self, round_id: &str, trigger: i64) -> TradeResult<Option<PreparedIncrease>> {
+        let Some(id) = self.spike_trade_id(round_id).await? else { return Ok(None); };
+        let wait = (trigger + super::ENTRY_RISK_CHECK_DELAY_MS - now_ms()).max(0) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        let account = self.account.read().await;
+        let Some(exchange) = &account.exchange else { return Ok(None); };
+        let trade = self.load(&id)?;
+        if trade.status != "open" || now_ms() >= trade.deadline || trade.mode != account.settings.mode
+            || !account.matches_key(trade.account_fingerprint.as_deref()) || trade.pending_increase().is_some() {
+            return Ok(None);
+        }
+        let mut core = exchange.lock().await;
+        let checked_at = now_ms();
+        let market = super::entry_market(&mut core, &trade.unified_symbol).await?;
+        check_increase_orders(&mut core, &trade).await?;
+        Ok(Some(PreparedIncrease { revision: account.revision, trade_id: id, orders: trade.orders, market, checked_at }))
+    }
+
+    pub(crate) async fn submit_spike_increase(
+        &self, intent: OrderIntent, revision: uuid::Uuid, round: RoundOrder<'_>, prepared: Option<PreparedIncrease>,
+        guard: impl Fn(bool) -> TradeResult<()>,
+    ) -> TradeResult<Value> {
+        let trigger = intent.spike_exit.map(|plan| plan.trigger_time);
+        let _operation = super::before_entry_deadline(trigger, self.operations.lock()).await?;
+        let account = super::before_entry_deadline(trigger, self.account.read()).await?;
+        guard(false)?;
+        let exchange = super::entry_exchange(&account, revision)?;
+        Self::check_intent(&account.settings, &intent)?;
+        let increase = round.increase.as_ref().ok_or("补仓缺少目标仓位。")?;
+        self.increase_round_trade(&account, exchange, &intent, &round, increase, prepared, &guard).await
+    }
+
     pub(super) async fn increase_round_trade(
         &self,
         account: &Account,
@@ -43,6 +82,7 @@ impl Trader {
         intent: &OrderIntent,
         round: &RoundOrder<'_>,
         increase: &RoundIncrease<'_>,
+        prepared: Option<PreparedIncrease>,
         guard: &impl Fn(bool) -> TradeResult<()>,
     ) -> TradeResult<Value> {
         let _trade_operation = self.begin_trade_operation(increase.trade_id)?;
@@ -68,6 +108,14 @@ impl Trader {
         if !trade.hedged || trade.status != "open" || now_ms() >= trade.deadline {
             return Err("该轮没有可补仓的策略持仓。".into());
         }
+        let spike = intent.spike_exit;
+        if let Some(plan) = spike {
+            if !(2..=4).contains(&plan.level)
+                || trade.last_spike_level.is_none_or(|level| level > plan.level)
+                || trade.orders.iter().any(|order| order.spike_exit.is_some_and(|entry| entry.level >= plan.level)) {
+                return Err("此级别已处理或不符合补仓范围。".into());
+            }
+        }
         if !trade
             .orders
             .iter()
@@ -82,35 +130,43 @@ impl Trader {
             return Err("补仓需沿用现有杠杆，并等上一笔补仓核对完成。".into());
         }
 
-        let mut core = exchange.lock().await;
-        call_typed(core.load_markets(&[ExchangeValue::Bool(false)]))
-            .await
-            .map_err(|error| format!("加载交易所市场失败：{}", readable(&error)))?;
-        let market = ccxt_pro::get_value(
-            &core.markets,
-            &ExchangeValue::from(trade.unified_symbol.as_str()),
-        )
-        .to_json();
-        if market.is_null() {
-            return Err("找不到这笔交易的币安合约。".into());
-        }
-        let mark = mark_price(&mut core, &trade.symbol).await?;
-        let amount = minimum_order_amount(&market, mark, account.settings.max_notional)?;
-        self.refresh_pending_exits(&mut core, &mut trade).await;
-        check_increase_orders(&mut core, &trade).await?;
-        let positions = position_rows(&mut core, &trade.symbol).await?;
-        let position = position_value(
-            &positions,
-            &trade.symbol,
-            trade.side.position_side(),
-            "positionAmt",
-        );
+        let trigger = spike.map(|plan| plan.trigger_time);
+        let mut core = super::before_entry_deadline(trigger, exchange.lock()).await?;
+        let prepared = prepared.filter(|snapshot| snapshot.revision == account.revision && snapshot.trade_id == trade.id
+            && snapshot.orders == trade.orders && now_ms() - snapshot.checked_at <= super::MAX_PREPARED_RISK_AGE_MS);
+        let market = match prepared {
+            Some(snapshot) => snapshot.market,
+            None => super::before_entry_deadline(trigger, async {
+                let market = super::entry_market(&mut core, &trade.unified_symbol).await?;
+                self.refresh_pending_exits(&mut core, &mut trade).await;
+                check_increase_orders(&mut core, &trade).await?;
+                Ok::<_, String>(market)
+            }).await??,
+        };
+        let positions = super::before_entry_deadline(trigger, position_rows(&mut core, &trade.symbol)).await??;
+        let position = position_value(&positions, &trade.symbol, trade.side.position_side(), "positionAmt");
         if !owns_position(&trade, position) {
             return Err("币安同向持仓与该轮策略的剩余数量不一致。".into());
         }
+        let mark = position_value(&positions, &trade.symbol, trade.side.position_side(), "markPrice");
+        let mark = if mark > 0.0 { mark } else {
+            super::before_entry_deadline(trigger, mark_price(&mut core, &trade.symbol)).await??
+        };
+        let amount = if let Some(budget) = intent.entry_budget.filter(|_| spike.is_some()) {
+            let remaining = (trade.max_round_notional.unwrap_or(budget.max_round_notional) - trade.notional).max(0.0);
+            super::market_order_amount(&market, mark, account.settings.max_notional, Some(remaining.min(budget.target_notional)))?
+        } else {
+            minimum_order_amount(&market, mark, account.settings.max_notional)?
+        };
+        if let Some(plan) = spike {
+            super::spike_exits::check_initial_stop(&core, &trade.unified_symbol, plan, mark)?;
+        }
+        if trade.max_round_notional.is_some_and(|limit| trade.notional + amount * mark > limit) {
+            return Err("补仓会超过本轮最高投入金额。".into());
+        }
         let estimated_notional = (position.abs() + amount) * mark;
-        if !increase.max_position_notional.is_finite()
-            || estimated_notional > increase.max_position_notional
+        if (spike.is_none() && (!increase.max_position_notional.is_finite()
+            || estimated_notional > increase.max_position_notional))
             || amount * mark > account.settings.max_notional
         {
             return Err("补仓金额超过单笔或累计持仓上限。".into());
@@ -119,6 +175,7 @@ impl Trader {
             return Err("持仓已到期，跳过补仓。".into());
         }
 
+        let reserved = super::reserve_entry_request(&mut core, trigger).await?;
         guard(true)?;
         let mut pending = order_record(
             ADD_ENTRY,
@@ -129,12 +186,26 @@ impl Trader {
             "placed",
         );
         pending.client_order_id = Some(client_id.clone());
+        pending.spike_exit = spike;
         let index = trade.orders.len();
         trade.orders.push(pending);
+        if let Some(plan) = spike { trade.last_spike_level = Some(plan.level); }
         self.save(&trade)?;
+        let params = match super::spike_order_params(&client_id, trade.side, trigger, now_ms()) {
+            Ok(params) => params,
+            Err(error) => {
+                trade.orders[index].status = "failed".into();
+                trade.orders[index].error = Some(error.clone());
+                self.save(&trade)?;
+                return Err(error);
+            }
+        };
+        let prior_rate_limit = core.enableRateLimit.clone();
+        if reserved { core.enableRateLimit = ExchangeValue::Bool(false); }
         let response = place_market(&mut core, &trade.unified_symbol, trade.side.entry(), amount,
-            json!({"newClientOrderId":client_id,"positionSide":trade.side.position_side(),"newOrderRespType":"RESULT"}),
+            params,
         ).await;
+        core.enableRateLimit = prior_rate_limit;
         match response {
             Ok(response) => {
                 let order = order_record(
@@ -235,6 +306,11 @@ impl Trader {
         if !trade.verify_increase_protection {
             return Ok(());
         }
+        if trade.last_spike_level.is_some() {
+            trade.verify_increase_protection = false;
+            self.save(trade)?;
+            return self.setup_automatic_exits(core, trade).await;
+        }
         if let Err(error) = check_increase_orders(core, trade).await {
             trade.status = "closing".into();
             trade.error = Some(format!("补仓后保护单无法确认：{error}"));
@@ -255,13 +331,12 @@ fn increase_client_id(round: &RoundOrder<'_>) -> String {
     format!("pg-{}", &digest[..32])
 }
 
-fn owns_position(trade: &Trade, position: f64) -> bool {
+pub(super) fn owns_position(trade: &Trade, position: f64) -> bool {
     let exited: f64 = trade
         .orders
         .iter()
         .filter(|order| !matches!(order.kind.as_str(), "entry" | ADD_ENTRY))
-        .filter_map(|order| order.execution.as_ref())
-        .map(|execution| execution.filled)
+        .map(super::TradeOrder::filled_amount)
         .sum();
     let expected = trade.amount - exited;
     position * trade.side.sign() > 0.0 && (expected - position.abs()).abs() <= trade.amount * 1e-8
@@ -298,6 +373,12 @@ async fn check_increase_orders(core: &mut BinanceusdmCore, trade: &Trade) -> Tra
     let mut protected = [false, false];
     for order in conditional.iter().filter(same_side) {
         let id = order_id(&order["algoId"]);
+        if trade.last_spike_level.is_some() {
+            if !belongs_to_trade("stop-loss", id) {
+                return Err("存在其他同方向条件单，跳过补仓。".into());
+            }
+            continue;
+        }
         if order["closePosition"] != true && order["closePosition"] != "true" {
             return Err("同方向条件单需要覆盖整个仓位才能补仓。".into());
         }
@@ -308,6 +389,14 @@ async fn check_increase_orders(core: &mut BinanceusdmCore, trade: &Trade) -> Tra
         } else {
             return Err("存在其他同方向条件单，跳过补仓。".into());
         }
+    }
+    if trade.last_spike_level.is_some() {
+        let covered: f64 = conditional.iter().filter(same_side)
+            .filter_map(|order| super::number(&order["quantity"])).sum();
+        let exited: f64 = trade.orders.iter().filter(|order| order.entry_index.is_some())
+            .map(super::TradeOrder::filled_amount).sum();
+        return if (covered - (trade.amount - exited)).abs() <= trade.amount * 1e-8 { Ok(()) }
+            else { Err("分批止损数量尚未核对，跳过补仓。".into()) };
     }
     if !protected.into_iter().all(|configured| configured) {
         return Err("止损和止盈条件单需有效，才能补仓。".into());
@@ -428,6 +517,8 @@ mod tests {
             symbol: "BTCUSDT".into(),
             side: Side::Long,
             leverage: 1,
+            entry_budget: None,
+            spike_exit: None,
             stop_loss_percent: 1.0,
             take_profit_percent: 1.0,
             limit_exit_percent: 0.75,

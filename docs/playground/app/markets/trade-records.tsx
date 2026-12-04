@@ -37,7 +37,7 @@ function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnTyp
       <dl className={styles.tradeDetailGrid}>
         <div><dt>策略</dt><dd>{trade.strategy.name}</dd></div>
         <div><dt>数量 / 金额 (USDT)</dt><dd>{trade.amount} / {formatPrice(trade.notional)}</dd></div>
-        <div><dt>止损 / 止盈触发价</dt><dd>{formatPrice(trade.stopLoss ?? undefined)} / {formatPrice(trade.takeProfit ?? undefined)}</dd></div>
+        {trade.lastSpikeLevel == null && <div><dt>止损 / 止盈触发价</dt><dd>{formatPrice(trade.stopLoss ?? undefined)} / {formatPrice(trade.takeProfit ?? undefined)}</dd></div>}
         {trade.pendingLimitExitPercent != null && <div><dt>自动出场</dt><dd>正在核对并挂单，后台会自动处理</dd></div>}
         <div><dt>开仓手续费 (USDT)</dt><dd>{entryFee === null ? "—" : formatFee.format(entryFee)}</dd></div>
         <div><dt>平仓手续费 (USDT)</dt><dd>{exitFee === null ? "—" : formatFee.format(exitFee)}</dd></div>
@@ -51,8 +51,11 @@ function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnTyp
         <div className={styles.tradeOrders}>
           <strong>订单明细</strong>
           <ul>
-            {trade.orders.map((order, index) => <li key={index}>
+            {trade.orders.map((order, index) => {
+              const batch = order.spikeExit ?? (order.entryIndex == null ? undefined : trade.orders[order.entryIndex]?.spikeExit);
+              return <li key={index}>
               {orderLabels[order.kind]} {order.side === "buy" ? "买" : "卖"}
+              {batch && ` · ${batch.level} 级仓 · 数量 ${order.amount}`}
               {order.triggerPrice !== null ? ` 触发价 ${formatPrice(order.triggerPrice)}` : ""}
               {order.limitPrice != null ? ` 限价 ${formatPrice(order.limitPrice)}` : ""}
               {order.execution ? ` 成交均价 ${formatPrice(order.execution.quote / order.execution.filled)}` : ""} · {
@@ -60,7 +63,8 @@ function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnTyp
                   order.kind === "add-entry" && order.status === "placed" ? "待核对" : orderStatusLabels[order.status]}
               {order.exchangeId && <> · 订单号 {order.exchangeId}</>}
               {order.error && <> · {order.error}</>}
-            </li>)}
+            </li>;
+            })}
           </ul>
         </div>
       )}
@@ -303,7 +307,7 @@ export default function TradeRecords({ trades, activeMode, accountRevision, canD
                       <div className={styles.tradeActions}>
                         <button type="button" aria-expanded={isExpanded} aria-controls={isExpanded ? detailId : undefined}
                           onClick={() => setExpanded(isExpanded ? null : trade.id)}>
-                          {isExpanded ? "收起" : manageable ? "管理持仓" : "详情"}
+                          {isExpanded ? "收起" : manageable && trade.lastSpikeLevel == null ? "管理持仓" : "详情"}
                         </button>
                         {isTradeActive(trade) && <button type="button" className={styles.tradingClose}
                           disabled={deleting || closing !== null || managing || confirmingEntry || activeMode !== trade.mode} onClick={() => void close(trade)}>
@@ -313,7 +317,7 @@ export default function TradeRecords({ trades, activeMode, accountRevision, canD
                     </td>
                   </tr>
                   {isExpanded && <tr><td id={detailId} colSpan={COLUMN_COUNT} className={styles.tradeDetailCell}>
-                    {manageable && <PositionControls trade={trade} disabled={deleting || closing !== null || managing}
+                    {manageable && trade.lastSpikeLevel == null && <PositionControls trade={trade} disabled={deleting || closing !== null || managing}
                       onManage={(action) => manage(trade.id, action)} />}
                     <TradeDetails trade={trade} execution={execution} />
                   </td></tr>}

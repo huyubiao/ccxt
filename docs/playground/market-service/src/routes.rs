@@ -16,7 +16,7 @@ use crate::markets::{Exchange, Kind, MarketError, Markets};
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
 use crate::store::Store;
-use crate::strategy::{Rule, MAX_WINDOW_SECONDS, MIN_WINDOW_SECONDS};
+use crate::strategy::{Rule, MAX_WINDOW_SECONDS, MIN_WINDOW_SECONDS, SPIKE_DEADLINE_MS};
 use crate::trading::{PositionRequest, Trader};
 
 const DAY_MS: i64 = 86_400_000;
@@ -384,11 +384,17 @@ async fn alert_context(
         Err(_) => return error(StatusCode::BAD_GATEWAY, "暂时无法取得告警行情。"),
     };
     if turnover_view {
+        let budget = (now + SPIKE_DEADLINE_MS - now_ms()).max(0) as u64;
         let delay = time + VOLUME_DELAY_MS - now_ms();
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
-        }
-        let volume = binance.compare_turnover(&contract, time + 1, seconds).await;
+        let turnover = async {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+            binance.compare_turnover(&contract, time + 1, seconds).await
+        };
+        let Ok(volume) = tokio::time::timeout(Duration::from_millis(budget), turnover).await else {
+            return error(StatusCode::GATEWAY_TIMEOUT, "成交额核验超时。");
+        };
         return no_store(
             Json(json!({"turnover": volume.turnover, "baseline": volume.baseline})).into_response(),
         );
@@ -458,7 +464,7 @@ async fn monitor_rule(
     }
     let rule = body.ok().and_then(|Json(value)| {
         let revision = value["accountRevision"].as_str().and_then(|revision| uuid::Uuid::parse_str(revision).ok());
-        serde_json::from_value::<Rule>(value)
+        Rule::from_settings(value)
             .ok()
             .filter(|rule| rule.is_valid())
             .map(|rule| (rule, revision))
@@ -800,7 +806,7 @@ mod tests {
         let rule = json!({
             "enabled": true, "notify": false, "up": 6, "seconds": 30,
             "turnoverMultiple": 3, "observation": {"minutes": 12, "upPercent": 4},
-            "continuation": {"lookbackHours": 16, "maxRangePercent": 6.5}
+            "continuation": {"lookbackHours": 16, "maxRangePercent": 6.5, "initialNotional": 12.5, "maxRoundNotional": 35}
         });
         for (up, status) in [(Value::Null, StatusCode::BAD_REQUEST), (json!(-6), StatusCode::BAD_REQUEST),
             (json!(6), StatusCode::OK)] {
@@ -821,6 +827,28 @@ mod tests {
         assert_eq!(saved.observation.up_percent, 4.0);
         assert_eq!(saved.continuation.lookback_hours, 16);
         assert_eq!(saved.continuation.max_range_percent, 6.5);
+        assert_eq!(saved.continuation.initial_notional, 12.5);
+        assert_eq!(saved.continuation.max_round_notional, 35.0);
+
+        let request = axum::http::Request::builder()
+            .uri("/api/markets/background-monitor")
+            .method(Method::PUT)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({
+                "enabled": true, "notify": false, "up": 6, "seconds": 30,
+                "turnoverMultiple": 101, "observation": {"minutes": null, "upPercent": 4},
+                "continuation": {"lookbackHours": 3.5, "maxRangePercent": ""}
+            }).to_string()))
+            .unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        let saved = store.rule().unwrap();
+        assert_eq!(saved.turnover_multiple, 5.0);
+        assert_eq!(saved.observation.minutes, 15);
+        assert_eq!(saved.observation.up_percent, 4.0);
+        assert_eq!(saved.continuation.lookback_hours, 12);
+        assert_eq!(saved.continuation.max_range_percent, 5.0);
     }
 
     #[tokio::test]

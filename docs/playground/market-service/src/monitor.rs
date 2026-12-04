@@ -1,12 +1,12 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
@@ -14,34 +14,49 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::binance::{number, outbound_proxy, Binance, Contract, VOLUME_DELAY_MS};
+use crate::binance::{number, outbound_proxy, Binance, Contract};
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
-use crate::spike_trade::{observe_breakout, BreakoutObservation, Evaluation, Evaluator};
+use crate::recent_trades::{RecentTrades, MAX_SUBSCRIPTIONS};
+use crate::spike_trade::{observe_breakout, BreakoutObservation, Evaluation, Evaluator, FirstEvidence};
 use crate::store::{Delivery, Result, Store};
 use crate::strategy::{
-    Detection, Move, PriceWindow, Rule, Sample, Volume, MARKET_SPIKE_NAME,
+    spike_deadline, Detection, Move, PriceWindow, Rule, Sample, Volume, MARKET_SPIKE_NAME, SPIKE_DEADLINE_MS,
 };
-use crate::trading::Side;
+use crate::trading::{Side, SpikeExitPlan};
 
 const CHECK_LIMIT: usize = 100;
 const CHECK_CONCURRENCY: usize = 2;
-const MAX_QUEUE_AGE: i64 = 15_000;
 const MAX_MARKET_QUOTE_AGE_MS: i64 = 15_000;
 const MAX_EVALUATIONS: usize = 16;
 const MAX_BREAKOUT_OBSERVATIONS: usize = 4;
 const MAX_WATCHES: usize = 20;
 const WATCH_DURATION: i64 = 3_600_000;
-type ObservationTask = (String, BreakoutObservation, Option<oneshot::Sender<BreakoutObservation>>);
+struct ObservationTask {
+    id: String,
+    observation: BreakoutObservation,
+    scoring: Option<oneshot::Sender<BreakoutObservation>>,
+    rule: Rule,
+    round_id: String,
+    movement: Move,
+}
+pub(crate) type LatestQuotes = RwLock<HashMap<String, Sample>>;
 
 enum Feed {
-    Tickers(Vec<(String, Sample)>),
+    Tickers(Vec<Ticker>),
     Disconnected,
+}
+
+struct Ticker {
+    symbol: String,
+    sample: Sample,
+    turnover: Option<f64>,
 }
 
 struct Check {
     contract: Contract,
     first: Move,
+    prepared: Option<oneshot::Receiver<Option<FirstEvidence>>>,
 }
 
 struct Watch {
@@ -67,8 +82,9 @@ struct Monitor {
     rule: Rule,
     version: i64,
     windows: HashMap<String, PriceWindow>,
-    pending: VecDeque<Check>,
-    checks: JoinSet<(Check, Volume)>,
+    check_slots: Arc<Semaphore>,
+    checks: JoinSet<(Check, Option<Volume>)>,
+    preparations: JoinSet<()>,
     watches: HashMap<String, Watch>,
     contexts: JoinSet<(String, Value)>,
     context_queue: VecDeque<(String, String, i64)>,
@@ -76,6 +92,9 @@ struct Monitor {
     evaluations: JoinSet<Result<()>>,
     observation_binance: Arc<Binance>,
     observations: JoinSet<ObservationTask>,
+    recent_trades: Arc<RecentTrades>,
+    latest_quotes: Arc<LatestQuotes>,
+    delivery_due: bool,
 }
 
 pub async fn supervise(
@@ -94,8 +113,9 @@ pub async fn supervise(
             rule: Rule::default(),
             version: 0,
             windows: HashMap::new(),
-            pending: VecDeque::new(),
+            check_slots: Arc::new(Semaphore::new(CHECK_CONCURRENCY)),
             checks: JoinSet::new(),
+            preparations: JoinSet::new(),
             watches: HashMap::new(),
             contexts: JoinSet::new(),
             context_queue: VecDeque::new(),
@@ -103,6 +123,9 @@ pub async fn supervise(
             evaluations: JoinSet::new(),
             observation_binance: Arc::new(Binance::new()),
             observations: JoinSet::new(),
+            recent_trades: Arc::default(),
+            latest_quotes: Arc::default(),
+            delivery_due: false,
         };
         if let Err(error) = monitor.run(&mut stop).await {
             eprintln!("Market monitor stopped: {error}");
@@ -131,6 +154,9 @@ impl Monitor {
             self.event_loop(stop).await
         }
         .await;
+        self.latest_quotes.write().unwrap().clear();
+        self.checks.shutdown().await;
+        self.preparations.shutdown().await;
         self.observations.shutdown().await;
         let interrupted = self.store.interrupt_spike_evaluations(&self.owner, false);
         while let Some(job) = self.evaluations.join_next().await {
@@ -152,9 +178,14 @@ impl Monitor {
         let mut feeds = JoinSet::new();
         let mut feed: Option<AbortHandle> = None;
         let (tx, mut frames) = mpsc::channel(4);
+        let (trade_symbols, subscription) = watch::channel(Vec::new());
+        let mut trade_feeds = JoinSet::new();
+        trade_feeds.spawn(watch_recent_trades(subscription, Arc::clone(&self.recent_trades)));
         let mut directories = JoinSet::new();
         let mut deliveries = JoinSet::<(Delivery, &'static str)>::new();
         let mut contracts = HashMap::new();
+        let mut turnover_rank = HashMap::new();
+        let mut next_subscription = 0;
         let mut next_directory = 0;
         let mut next_prune = 0;
         let mut last_quote_at: Option<i64> = None;
@@ -181,6 +212,11 @@ impl Monitor {
                         self.clear_window(false).await?;
                         last_quote_at = None;
                         if self.version != version || !rule.enabled { self.watches.clear(); }
+                        if !rule.enabled {
+                            trade_symbols.send_replace(Vec::new());
+                            turnover_rank.clear();
+                            next_subscription = 0;
+                        }
                         self.rule = rule;
                         self.version = version;
                     }
@@ -198,17 +234,15 @@ impl Monitor {
                             }
                         }
                         self.expire_watches(now)?;
-                        if rule.notify && deliveries.is_empty() {
-                            if let Some(delivery) = self.store.claim_delivery(now)? {
-                                let notifier = Arc::clone(&self.notifier);
-                                deliveries.spawn(async move {
-                                    let status = match format_event(&delivery.event) {
-                                        Some(message) => notifier.send(message).await,
-                                        None => "invalid",
-                                    };
-                                    (delivery, status)
-                                });
-                            }
+                        self.delivery_due = true;
+                        if now >= next_subscription && !contracts.is_empty() && !turnover_rank.is_empty() {
+                            let desired = most_active_contracts(&contracts, &turnover_rank);
+                            trade_symbols.send_if_modified(|current| {
+                                if *current == desired { return false; }
+                                *current = desired;
+                                true
+                            });
+                            next_subscription = now + 60_000;
                         }
                     }
                     if now >= next_prune {
@@ -219,8 +253,15 @@ impl Monitor {
                 frame = frames.recv() => match frame {
                     Some((epoch, _)) if epoch != generation => {},
                     Some((_, Feed::Tickers(tickers))) => {
-                        for (symbol, sample) in tickers {
+                        for Ticker { symbol, sample, turnover } in tickers {
+                            if let Some(turnover) = turnover { turnover_rank.insert(symbol.clone(), turnover); }
                             if let Some(contract) = contracts.get(&symbol) {
+                                {
+                                    let mut quotes = self.latest_quotes.write().unwrap();
+                                    if quotes.get(&symbol).is_none_or(|quote| quote.time < sample.time) {
+                                        quotes.insert(symbol.clone(), sample);
+                                    }
+                                }
                                 self.observe(contract, sample)?;
                                 self.quote_watch(&symbol, sample)?;
                                 last_quote_at = Some(last_quote_at.map_or(sample.time, |time| time.max(sample.time)));
@@ -241,8 +282,11 @@ impl Monitor {
                     _ => next_directory = now_ms() + 5_000,
                 },
                 task = self.checks.join_next(), if !self.checks.is_empty() => {
-                    if let Some(Ok((check, volume))) = task { self.settle(check, Some(volume), "unavailable")?; }
+                    if let Some(Ok((check, volume))) = task {
+                        self.settle(check, volume, if volume.is_some() { "unavailable" } else { "timed-out" })?;
+                    }
                 }
+                _ = self.preparations.join_next(), if !self.preparations.is_empty() => {}
                 task = self.contexts.join_next(), if !self.contexts.is_empty() => {
                     if let Some(Ok((id, context))) = task { self.store.save_context(&id, &context)?; }
                 }
@@ -250,16 +294,40 @@ impl Monitor {
                     if let Some(job) = task { report_evaluation(job); }
                 }
                 task = self.observations.join_next(), if !self.observations.is_empty() => {
-                    if let Some(Ok((id, observation, scoring))) = task {
+                    if let Some(Ok(ObservationTask { id, observation, scoring, rule, round_id, movement })) = task {
                         self.store.finish_breakout_observation(&id, &self.owner, &json!(observation))?;
+                        if let BreakoutObservation::Ready { worst_price, .. } = &observation {
+                            if self.rule == rule && rule.enabled {
+                                let plan = SpikeExitPlan::from_low(movement.level, movement.sample.time,
+                                    *worst_price, movement.next_alert_price(rule.observation));
+                                let evaluator = Arc::clone(&self.evaluator);
+                                let owner = self.owner.clone();
+                                self.evaluations.spawn(async move {
+                                    evaluator.protect_upgrade(&id, &owner, rule, &round_id, plan).await
+                                });
+                            }
+                        }
                         if let Some(scoring) = scoring { let _ = scoring.send(observation); }
                     }
                 }
                 delivery = deliveries.join_next(), if !deliveries.is_empty() => {
                     if let Some(Ok((job, status))) = delivery { self.store.finish_delivery(&job, status, now_ms())?; }
+                    self.delivery_due = true;
                 }
             }
-            self.drain_checks()?;
+            if std::mem::take(&mut self.delivery_due)
+                && self.rule.enabled && self.rule.notify && deliveries.is_empty() {
+                if let Some(delivery) = self.store.claim_delivery(now_ms())? {
+                    let notifier = Arc::clone(&self.notifier);
+                    deliveries.spawn(async move {
+                        let status = match format_event(&delivery.event) {
+                            Some(message) => notifier.send(message).await,
+                            None => "invalid",
+                        };
+                        (delivery, status)
+                    });
+                }
+            }
             if self.contexts.is_empty() {
                 if let Some((id, symbol, time)) = self.context_queue.pop_front() {
                     let binance = Arc::clone(&self.binance);
@@ -275,8 +343,9 @@ impl Monitor {
     }
 
     async fn clear_window(&mut self, keep_series: bool) -> Result<()> {
+        self.latest_quotes.write().unwrap().clear();
         self.checks.shutdown().await;
-        self.pending.clear();
+        self.preparations.shutdown().await;
         self.windows.retain(|_, window| keep_series && window.has_confirmed_series());
         self.store.interrupt_spikes(&self.owner)
     }
@@ -289,48 +358,57 @@ impl Monitor {
             .observe(sample, self.rule);
         match observation {
             Some(Detection::CheckTurnover(first)) => {
-                let check = Check { contract: contract.clone(), first };
-                if self.pending.len() >= CHECK_LIMIT {
-                    self.settle(check, None, "skipped")?;
+                if self.checks.len() >= CHECK_LIMIT {
+                    self.settle(Check { contract: contract.clone(), first, prepared: None }, None, "skipped")?;
                 } else {
                     self.log_spike(
                         &contract.id, first, "pending", Some(self.rule.turnover_multiple), None,
                     )?;
-                    self.pending.push_back(check);
+                    self.start_check(contract, first);
                 }
             }
             Some(Detection::Confirmed(next, volume)) => {
-                self.confirm(contract, next, volume, None, None)?;
+                if self.confirm(contract, next, volume, None, None)?.is_none()
+                    && now_ms() >= next.sample.time + SPIKE_DEADLINE_MS {
+                    self.log_spike(&contract.id, next, "timed-out", None, Some(volume))?;
+                }
             }
             None => {}
         }
         Ok(())
     }
 
-    fn drain_checks(&mut self) -> Result<()> {
-        while self.checks.len() < CHECK_CONCURRENCY {
-            let Some(check) = self.pending.pop_front() else {
-                break;
-            };
-            let current = self.windows.get(&check.contract.id)
-                .is_some_and(|window| window.has_pending_series(check.first.sample.time));
-            if !current || now_ms() - check.first.sample.time > MAX_QUEUE_AGE {
-                self.settle(check, None, "unavailable")?;
-                continue;
-            }
-            let binance = Arc::clone(&self.binance);
-            let seconds = self.rule.seconds;
-            self.checks.spawn(async move {
-                let time = check.first.sample.time;
-                let delay = (time + VOLUME_DELAY_MS - now_ms()).max(0) as u64;
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                let volume = binance
-                    .compare_turnover(&check.contract, time + 1, seconds)
-                    .await;
-                (check, volume)
+    fn start_check(&mut self, contract: &Contract, first: Move) {
+        let deadline = spike_deadline(first.sample.time);
+        let rule = self.rule;
+        let prepared = (self.preparations.len() < MAX_EVALUATIONS).then(|| {
+            let (mut send, receive) = oneshot::channel();
+            let evaluator = Arc::clone(&self.evaluator);
+            let observation_binance = Arc::clone(&self.observation_binance);
+            let recent = Arc::clone(&self.recent_trades);
+            let contract = contract.clone();
+            self.preparations.spawn(async move {
+                let prepare = evaluator.prepare_first(&contract, first, rule, &recent, &observation_binance);
+                tokio::select! {
+                    _ = send.closed() => {}
+                    result = tokio::time::timeout_at(deadline, prepare) => { let _ = send.send(result.ok()); }
+                }
             });
-        }
-        Ok(())
+            receive
+        });
+        let check = Check { contract: contract.clone(), first, prepared };
+        let binance = Arc::clone(&self.binance);
+        let recent = Arc::clone(&self.recent_trades);
+        let slots = Arc::clone(&self.check_slots);
+        self.checks.spawn(async move {
+            let volume = tokio::time::timeout_at(deadline, async {
+                let _permit = slots.acquire().await.expect("turnover slots remain open");
+                binance.compare_turnover_with_recent(
+                    &check.contract, first.sample.time + 1, rule.seconds, Some(&recent),
+                ).await
+            }).await.ok();
+            (check, volume)
+        });
     }
 
     fn settle(
@@ -339,7 +417,7 @@ impl Monitor {
         volume: Option<Volume>,
         unavailable_status: &str,
     ) -> Result<()> {
-        let timely = now_ms() - check.first.sample.time <= MAX_QUEUE_AGE + 10_000;
+        let timely = now_ms() < check.first.sample.time + SPIKE_DEADLINE_MS;
         let multiple = volume.and_then(|volume| volume.multiple);
         let passed = volume.filter(|_| {
             timely && multiple.is_some_and(|multiple| multiple >= self.rule.turnover_multiple)
@@ -349,7 +427,7 @@ impl Monitor {
         let current = self.windows.get(symbol).is_some_and(|window| window.has_pending_series(first_time));
         let required = Some(self.rule.turnover_multiple);
         let confirmation = if let Some(confirmed_volume) = passed.filter(|_| current) {
-            self.confirm(&check.contract, check.first, confirmed_volume, required, Some(first_time))?
+            self.confirm(&check.contract, check.first, confirmed_volume, required, check.prepared)?
                 .map(|confirmed_at| (confirmed_volume, confirmed_at))
         } else {
             None
@@ -358,7 +436,11 @@ impl Monitor {
             window.settle(first_time, self.rule.observation, confirmation);
         }
         if confirmation.is_none() {
-            let status = if !current || passed.is_some() {
+            let status = if !current {
+                "interrupted"
+            } else if !timely || now_ms() >= first_time + SPIKE_DEADLINE_MS {
+                "timed-out"
+            } else if passed.is_some() {
                 "interrupted"
             } else if timely && multiple.is_some() {
                 "below-threshold"
@@ -404,27 +486,35 @@ impl Monitor {
         movement: Move,
         volume: Volume,
         required: Option<f64>,
-        series_trigger_time: Option<i64>,
+        preparation: Option<oneshot::Receiver<Option<FirstEvidence>>>,
     ) -> Result<Option<i64>> {
         let symbol = &contract.id;
         let mut event = self.event(symbol, movement);
         let threshold = movement.threshold;
         let time = movement.sample.time;
+        let deadline_at = time + SPIKE_DEADLINE_MS;
+        if now_ms() >= deadline_at {
+            return Ok(None);
+        }
+        let first = required.is_some();
         let id = format!(
             "market-spike:{symbol}:{time}:{}:{threshold}:{}",
             self.rule.seconds, movement.level
         );
         event["kind"] = json!("market-spike");
         event["volume"] = json!(volume);
-        if series_trigger_time.is_some() {
+        event["deadlineAt"] = json!(deadline_at);
+        if first {
             event["marketStateLookbackHours"] = json!(self.rule.continuation.lookback_hours);
             event["marketStateBaselinePercent"] = json!(self.rule.continuation.max_range_percent);
         }
         let evaluate = volume.multiple.map(|_| time);
-        let can_queue = self.evaluations.len() < MAX_EVALUATIONS;
-        let can_observe = self.observations.len() < MAX_BREAKOUT_OBSERVATIONS;
+        let can_queue = self.evaluations.len() < MAX_EVALUATIONS && (!first || preparation.is_some());
+        let can_observe = if first { can_queue } else { self.observations.len() < MAX_BREAKOUT_OBSERVATIONS };
         if evaluate.is_some() {
             event["continuation"] = json!({"status":if can_queue { "pending" } else { "queue-skipped" }});
+        }
+        if evaluate.is_some() || !first {
             event["breakoutObservation"] = json!(if can_observe {
                 BreakoutObservation::Pending
             } else {
@@ -436,6 +526,7 @@ impl Monitor {
             .store
             .confirm(&id, &event, self.rule, &self.owner, self.version, confirmed_at)?
         {
+            self.delivery_due = true;
             self.log_spike(
                 symbol,
                 movement,
@@ -443,7 +534,7 @@ impl Monitor {
                 required,
                 Some(volume),
             )?;
-            let (scoring, observation) = (evaluate.is_some() && can_queue && can_observe)
+            let (scoring, observation) = (evaluate.is_some() && can_queue && can_observe && !first)
                 .then(oneshot::channel)
                 .unzip();
             if let Some(trigger_time) = evaluate.filter(|_| can_queue) {
@@ -451,19 +542,27 @@ impl Monitor {
                 let evaluation = Evaluation {
                     id: id.clone(), round_id: round_id(symbol, movement), contract: contract.clone(), trigger_time, volume, observation,
                     first_trigger_time: movement.first_trigger_time,
-                    interval_start: movement.interval_start, entry_candidate: series_trigger_time.is_some(),
+                    interval_start: movement.interval_start, entry_candidate: first,
                     side: Side::Long,
                     rule: self.rule, owner: self.owner.clone(),
+                    reference_price: movement.previous,
+                    level: movement.level,
+                    next_alert_price: movement.next_alert_price(self.rule.observation),
+                    latest_quotes: Arc::clone(&self.latest_quotes),
+                    recent_trades: Arc::clone(&self.recent_trades),
                 };
-                self.evaluations.spawn(async move { evaluator.evaluate(evaluation).await });
+                self.evaluations.spawn(async move { evaluator.evaluate(evaluation, preparation).await });
             }
-            if evaluate.is_some() && can_observe {
+            if can_observe && !first {
                 let binance = Arc::clone(&self.observation_binance);
+                let recent = Arc::clone(&self.recent_trades);
                 let alert_id = id.clone();
+                let round_id = round_id(symbol, movement);
+                let rule = self.rule;
                 let symbol = symbol.to_owned();
                 self.observations.spawn(async move {
-                    let observed = observe_breakout(&binance, &symbol, movement, true).await;
-                    (alert_id, observed, scoring)
+                    let observation = observe_breakout(&binance, &recent, &symbol, movement, true).await;
+                    ObservationTask { id: alert_id, observation, scoring, rule, round_id, movement }
                 });
             }
             self.start_watch(symbol, time)?;
@@ -574,17 +673,91 @@ fn report_evaluation(job: std::result::Result<Result<()>, tokio::task::JoinError
     }
 }
 
-const MARKET_HOST: &str = "fstream.binance.com";
 const MARKET_STREAM: &str = "wss://fstream.binance.com/market/ws/!miniTicker@arr";
+const TRADE_STREAM: &str = "wss://fstream.binance.com/market/ws";
 const MAX_MARKET_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
-type MarketSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type MarketSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn most_active_contracts(
+    contracts: &HashMap<String, Contract>, turnover: &HashMap<String, f64>,
+) -> Vec<String> {
+    let mut ranked: Vec<_> = turnover.iter().filter(|(symbol, _)| contracts.contains_key(*symbol)).collect();
+    ranked.sort_unstable_by(|(left_symbol, left), (right_symbol, right)| {
+        right.total_cmp(left).then_with(|| left_symbol.cmp(right_symbol))
+    });
+    let mut symbols: Vec<_> = ranked.into_iter().take(MAX_SUBSCRIPTIONS)
+        .map(|(symbol, _)| symbol.clone()).collect();
+    symbols.sort_unstable();
+    symbols
+}
+
+async fn watch_recent_trades(mut desired: watch::Receiver<Vec<String>>, recent: Arc<RecentTrades>) {
+    loop {
+        if desired.wait_for(|symbols| !symbols.is_empty()).await.is_err() {
+            break;
+        }
+        if let Ok(Ok(mut connection)) =
+            tokio::time::timeout(Duration::from_secs(10), connect_market_stream(TRADE_STREAM)).await
+        {
+            let _ = receive_recent_trades(&mut connection, &mut desired, &recent).await;
+        }
+        recent.retain(&[]);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn receive_recent_trades(
+    connection: &mut MarketSocket, desired: &mut watch::Receiver<Vec<String>>, recent: &RecentTrades,
+) -> Result<()> {
+    let mut active = Vec::new();
+    loop {
+        let symbols = desired.borrow_and_update().clone();
+        recent.retain(&symbols);
+        if symbols.is_empty() {
+            return Ok(());
+        }
+        for (method, from, other) in [("UNSUBSCRIBE", &active, &symbols), ("SUBSCRIBE", &symbols, &active)] {
+            let streams: Vec<_> = from.iter().filter(|symbol| !other.contains(symbol))
+                .map(|symbol| format!("{}@aggTrade", symbol.to_ascii_lowercase())).collect();
+            if !streams.is_empty() {
+                let request = json!({"method": method, "params": streams, "id": 1});
+                connection.send(Message::Text(request.to_string())).await?;
+            }
+        }
+        active = symbols;
+        loop {
+            let frame = tokio::select! {
+                changed = desired.changed() => { changed?; break; }
+                frame = tokio::time::timeout(Duration::from_secs(20), connection.next()) => frame?,
+            };
+            match frame.transpose()? {
+                Some(Message::Text(text)) => record_recent_trade(recent, &text)?,
+                Some(Message::Ping(_)) => connection.flush().await?,
+                Some(Message::Close(_)) | None => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn record_recent_trade(recent: &RecentTrades, text: &str) -> Result<()> {
+    let event: Value = serde_json::from_str(text)?;
+    if event.get("code").is_some() {
+        return Err("Binance rejected an aggregate trade subscription".into());
+    }
+    if event["e"] == "aggTrade" && event["st"].as_i64() != Some(2) {
+        let symbol = event["s"].as_str().ok_or("Missing aggregate trade symbol")?.to_owned();
+        recent.record(&symbol, &serde_json::from_value(event)?);
+    }
+    Ok(())
+}
 
 async fn watch_tickers(tx: mpsc::Sender<(u64, Feed)>, generation: u64) {
     loop {
         // Read the original exchange frame. The generated Pro venue wrappers
         // currently fail to dispatch this stream and can overflow the stack.
         if let Ok(Ok(mut connection)) =
-            tokio::time::timeout(Duration::from_secs(10), connect_market_stream()).await
+            tokio::time::timeout(Duration::from_secs(10), connect_market_stream(MARKET_STREAM)).await
         {
             while let Ok(Some(tickers)) =
                 tokio::time::timeout(Duration::from_secs(15), next_market_frame(&mut connection))
@@ -593,7 +766,11 @@ async fn watch_tickers(tx: mpsc::Sender<(u64, Feed)>, generation: u64) {
                 let now = now_ms();
                 let ticks = tickers
                     .iter()
-                    .filter_map(|ticker| ticker_sample(ticker, now))
+                    .filter_map(|ticker| {
+                        let (symbol, sample) = ticker_sample(ticker, now)?;
+                        let turnover = number(&ticker["q"]).filter(|amount| *amount >= 0.0);
+                        Some(Ticker { symbol, sample, turnover })
+                    })
                     .collect();
                 if tx.send((generation, Feed::Tickers(ticks))).await.is_err() {
                     return;
@@ -607,15 +784,17 @@ async fn watch_tickers(tx: mpsc::Sender<(u64, Feed)>, generation: u64) {
     }
 }
 
-async fn connect_market_stream() -> Result<MarketSocket> {
+pub(crate) async fn connect_market_stream(url: &str) -> Result<MarketSocket> {
     let config = Some(WebSocketConfig {
         max_message_size: Some(MAX_MARKET_MESSAGE_BYTES),
         max_frame_size: Some(MAX_MARKET_MESSAGE_BYTES),
         ..WebSocketConfig::default()
     });
-    let Some(proxy) = outbound_proxy().filter(|_| !no_proxy_market_host()) else {
+    let destination = reqwest::Url::parse(url)?;
+    let host = destination.host_str().ok_or("Missing WebSocket host")?;
+    let Some(proxy) = outbound_proxy().filter(|_| !no_proxy_market_host(host)) else {
         return Ok(
-            tokio_tungstenite::connect_async_with_config(MARKET_STREAM, config, false)
+            tokio_tungstenite::connect_async_with_config(url, config, false)
                 .await?
                 .0,
         );
@@ -631,7 +810,7 @@ async fn connect_market_stream() -> Result<MarketSocket> {
     .await?;
     tunnel
         .write_all(
-            format!("CONNECT {MARKET_HOST}:443 HTTP/1.1\r\nHost: {MARKET_HOST}:443\r\n\r\n")
+            format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n")
                 .as_bytes(),
         )
         .await?;
@@ -650,13 +829,13 @@ async fn connect_market_stream() -> Result<MarketSocket> {
         return Err("HTTP CONNECT proxy rejected the market WebSocket".into());
     }
     Ok(
-        tokio_tungstenite::client_async_tls_with_config(MARKET_STREAM, tunnel, config, None)
+        tokio_tungstenite::client_async_tls_with_config(url, tunnel, config, None)
             .await?
             .0,
     )
 }
 
-fn no_proxy_market_host() -> bool {
+fn no_proxy_market_host(host: &str) -> bool {
     std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .is_ok_and(|entries| {
@@ -666,8 +845,8 @@ fn no_proxy_market_host() -> bool {
                     .unwrap_or(entry)
                     .trim_start_matches('.');
                 domain == "*"
-                    || MARKET_HOST.eq_ignore_ascii_case(domain)
-                    || MARKET_HOST
+                    || host.eq_ignore_ascii_case(domain)
+                    || host
                         .strip_suffix(domain)
                         .is_some_and(|prefix| prefix.ends_with('.'))
             })

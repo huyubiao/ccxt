@@ -8,11 +8,13 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::now_ms;
+use crate::recent_trades::RecentTrades;
 use crate::strategy::{turnover_baseline, Sample, Volume};
 
 const MINUTE: i64 = 60_000;
 const TRADE_PAGE_SIZE: usize = 1_000;
 const MAX_TRADE_PAGES: usize = 12;
+const MAX_ALERT_TURNOVER_PAGES: usize = 80;
 pub const VOLUME_DELAY_MS: i64 = 2_000;
 
 #[derive(Clone, Serialize)]
@@ -201,6 +203,18 @@ impl Binance {
     }
 
     pub async fn turnover(&self, contract: &Contract, start: i64, end: i64) -> Option<f64> {
+        self.turnover_with_page_limit(contract, start, end, MAX_TRADE_PAGES, None)
+            .await
+    }
+
+    async fn turnover_with_page_limit(
+        &self,
+        contract: &Contract,
+        start: i64,
+        end: i64,
+        max_pages: usize,
+        recent: Option<&RecentTrades>,
+    ) -> Option<f64> {
         let start = start.max(contract.onboard_at);
         if start >= end {
             return Some(0.0);
@@ -209,15 +223,15 @@ impl Binance {
         let last_minute = end.div_euclid(MINUTE) * MINUTE;
         if first_minute > last_minute {
             return self
-                .trade_window(&contract.id, start, end)
+                .trade_window_with_page_limit(&contract.id, start, end, max_pages, recent)
                 .await
                 .ok()
                 .map(|trades| trades.total);
         }
         let (middle, head, tail) = tokio::join!(
             self.minute_turnover(&contract.id, first_minute, last_minute),
-            self.trade_window(&contract.id, start, first_minute),
-            self.trade_window(&contract.id, last_minute, end),
+            self.trade_window_with_page_limit(&contract.id, start, first_minute, max_pages, recent),
+            self.trade_window_with_page_limit(&contract.id, last_minute, end, max_pages, recent),
         );
         let middle = middle.ok()?;
         let total = (first_minute..last_minute)
@@ -229,6 +243,12 @@ impl Binance {
     }
 
     pub async fn compare_turnover(&self, contract: &Contract, end: i64, seconds: u32) -> Volume {
+        self.compare_turnover_with_recent(contract, end, seconds, None).await
+    }
+
+    pub(crate) async fn compare_turnover_with_recent(
+        &self, contract: &Contract, end: i64, seconds: u32, recent: Option<&RecentTrades>,
+    ) -> Volume {
         let start = end - i64::from(seconds) * 1_000;
         let baseline_end = start.div_euclid(MINUTE) * MINUTE;
         let baseline_start = baseline_end - 60 * MINUTE;
@@ -246,7 +266,10 @@ impl Binance {
                 .collect();
             turnover_baseline(&minutes, seconds)
         };
-        let (turnover, baseline) = tokio::join!(self.turnover(contract, start, end), baseline);
+        let (turnover, baseline) = tokio::join!(
+            self.turnover_with_page_limit(contract, start, end, MAX_ALERT_TURNOVER_PAGES, recent),
+            baseline,
+        );
         Volume::new(turnover, baseline)
     }
 
@@ -279,16 +302,69 @@ impl Binance {
         symbol: &str,
         start: i64,
         end: i64,
+        recent: Option<&RecentTrades>,
+    ) -> Result<TradeWindow, UpstreamError> {
+        self.trade_window_with_page_limit(symbol, start, end, MAX_TRADE_PAGES, recent)
+            .await
+    }
+
+    async fn trade_window_with_page_limit(
+        &self,
+        symbol: &str,
+        start: i64,
+        end: i64,
+        max_pages: usize,
+        recent: Option<&RecentTrades>,
+    ) -> Result<TradeWindow, UpstreamError> {
+        if start >= end {
+            return Ok(TradeWindow::default());
+        }
+        if let Some(recent) = recent {
+            let rest_at = end - 1 + VOLUME_DELAY_MS;
+            if let Some(window) = recent.window(symbol, start, end, rest_at).await {
+                return Ok(window);
+            }
+            let delay = (rest_at - now_ms()).max(0) as u64;
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
+        self.read_trade_window(symbol, start, end, max_pages, None).await
+    }
+
+    pub(crate) async fn timely_trade_window(
+        &self, recent: &RecentTrades, symbol: &str, start: i64, end: i64, deadline: i64,
+    ) -> Result<TradeWindow, UpstreamError> {
+        let cached = recent.window(symbol, start, end, deadline);
+        let rest = async {
+            let delay = (end - now_ms()).max(0) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            if now_ms() >= deadline { return Err(UpstreamError::Unavailable); }
+            self.read_trade_window(symbol, start, end, MAX_TRADE_PAGES, Some(deadline - 1)).await
+        };
+        tokio::pin!(cached, rest);
+        tokio::select! {
+            biased;
+            data = &mut cached => match data {
+                Some(window) => Ok(window),
+                None => rest.await,
+            },
+            data = &mut rest => match data {
+                Ok(window) => Ok(window),
+                Err(error) => cached.await.ok_or(error),
+            },
+        }
+    }
+
+    async fn read_trade_window(
+        &self, symbol: &str, start: i64, end: i64, max_pages: usize, verify_through: Option<i64>,
     ) -> Result<TradeWindow, UpstreamError> {
         let mut trades = TradeWindow::default();
-        if start >= end {
-            return Ok(trades);
-        }
         let mut from_id = None;
-        for _ in 0..MAX_TRADE_PAGES {
+        for _ in 0..max_pages {
             let query = match from_id {
                 None => {
-                    json!({"symbol": symbol, "startTime": start, "endTime": end - 1, "limit": TRADE_PAGE_SIZE})
+                    json!({"symbol": symbol, "startTime": start, "endTime": verify_through.unwrap_or(end - 1), "limit": TRADE_PAGE_SIZE})
                 }
                 Some(id) => json!({"symbol": symbol, "fromId": id, "limit": TRADE_PAGE_SIZE}),
             };
@@ -299,11 +375,13 @@ impl Binance {
             {
                 trades.add(trade)?;
             }
-            if page.len() < TRADE_PAGE_SIZE || page.last().is_some_and(|last| last.time >= end) {
+            let covered = page.last().is_some_and(|last| last.time >= end);
+            if covered || page.len() < TRADE_PAGE_SIZE {
                 return trades
                     .total
                     .is_finite()
                     .then_some(trades)
+                    .filter(|_| verify_through.is_none() || covered)
                     .ok_or(UpstreamError::Unavailable);
             }
             let last = page.last().ok_or(UpstreamError::Unavailable)?;
@@ -349,11 +427,11 @@ pub fn outbound_proxy() -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct AggregateTrade {
+pub(crate) struct AggregateTrade {
     #[serde(rename = "a")]
-    id: i64,
+    pub id: i64,
     #[serde(rename = "T")]
-    time: i64,
+    pub time: i64,
     #[serde(rename = "p")]
     price: Value,
     #[serde(rename = "q")]
@@ -372,7 +450,7 @@ pub(crate) struct TradeWindow {
 }
 
 impl TradeWindow {
-    fn add(&mut self, trade: &AggregateTrade) -> Result<(), UpstreamError> {
+    pub(crate) fn add(&mut self, trade: &AggregateTrade) -> Result<(), UpstreamError> {
         let price = number(&trade.price).ok_or(UpstreamError::Unavailable)?;
         let quantity = number(&trade.quantity).ok_or(UpstreamError::Unavailable)?;
         let amount = price * quantity;
@@ -391,6 +469,16 @@ impl TradeWindow {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, later: &Self) {
+        self.total += later.total;
+        self.taker_buy += later.taker_buy;
+        if let Some(last) = later.last {
+            self.low = self.last.map_or(later.low, |_| self.low.min(later.low));
+            self.high = self.high.max(later.high);
+            self.last = Some(last);
+        }
     }
 }
 
@@ -441,6 +529,56 @@ pub fn number(value: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{extract::Query, routing::get, Json, Router};
+
+    #[tokio::test]
+    async fn initial_alert_turnover_can_read_past_twelve_trade_pages() {
+        const END: i64 = 61 * MINUTE + 30_000;
+        const SECONDS: u32 = 10;
+        const START: i64 = END - (SECONDS as i64) * 1_000;
+        const IN_WINDOW: usize = 12_345;
+        let app = Router::new()
+            .route("/aggTrades", get(|Query(params): Query<HashMap<String, String>>| async move {
+                let first_id = params.get("fromId").map_or(1, |id| id.parse::<usize>().unwrap());
+                Json((first_id..=IN_WINDOW)
+                    .take(TRADE_PAGE_SIZE)
+                    .map(|id| json!({"a": id, "T": START, "p": "2", "q": "3", "m": false}))
+                    .collect::<Vec<_>>())
+            }))
+            .route("/klines", get(|| async {
+                Json((MINUTE..61 * MINUTE)
+                    .step_by(MINUTE as usize)
+                    .map(|time| json!([time, 0, 0, 0, 0, 0, 0, "600", 0, 0, "300"]))
+                    .collect::<Vec<_>>())
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut rest = BinanceusdmCore::new(Config::new().enable_rate_limit(false).into_option());
+        let mut urls = rest.urls.to_json();
+        urls["api"]["fapiPublic"] = json!(url);
+        rest.urls = ExchangeValue::from_json(&urls);
+        let binance = Binance { rest: Mutex::new(rest), directory: Mutex::new(None) };
+        let contract = Contract {
+            id: "EVAAUSDT".into(), base: "EVAA".into(), quote: "USDT".into(),
+            kind: "PERPETUAL".into(), onboard_at: 0,
+        };
+
+        assert!(binance.trade_window(&contract.id, START, END, None).await.is_err());
+        let volume = binance.compare_turnover(&contract, END, SECONDS).await;
+        assert_eq!(volume, Volume::new(Some(74_070.0), Some(100.0)));
+        assert!(binance.read_trade_window(&contract.id, START, END, 80, Some(END + 1_000)).await.is_err());
+
+        let recent = RecentTrades::default();
+        recent.retain(&[contract.id.clone()]);
+        for (id, time) in [(1, START - 1), (2, START), (3, END - 1), (4, END)] {
+            let trade = serde_json::from_value(json!({"a":id,"T":time,"p":2,"q":3,"m":false})).unwrap();
+            recent.record(&contract.id, &trade);
+        }
+        let cached = binance.compare_turnover_with_recent(&contract, END, SECONDS, Some(&recent)).await;
+        assert_eq!(cached, Volume::new(Some(12.0), Some(100.0)));
+        server.abort();
+    }
 
     #[test]
     fn trade_window_uses_the_taker_side_and_keeps_the_price_extremes() {

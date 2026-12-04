@@ -287,6 +287,15 @@ impl Store {
         if read_rule(&tx)? != Some(rule) {
             return Ok(false);
         }
+        let now = if let Some(deadline) = event["deadlineAt"].as_i64() {
+            let current = now_ms();
+            if current >= deadline {
+                return Ok(false);
+            }
+            current
+        } else {
+            now
+        };
         let signal = json!({"strategy": {"id": STRATEGY, "name": MARKET_SPIKE_NAME}, "symbol": event["symbol"], "time": event["time"]});
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO monitor_alert (id,event,confirmedAt,delivery,nextAttempt)
@@ -382,6 +391,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_spike_protection_error(&self, id: &str, owner: &str, error: &str) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.protectionError', ?1)
+            WHERE id = ?2 AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?3)",
+            params![error, id, owner])?;
+        Ok(())
+    }
+
     pub fn allow_spike_order(
         &self, id: &str, owner: &str, rule: Rule, now: i64, claim: Option<&Value>,
     ) -> Result<bool> {
@@ -392,8 +408,9 @@ impl Store {
         }
         let allowed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM monitor_alert WHERE id = ?
             AND json_extract(event, '$.continuation.status') = 'pending'
+            AND (json_extract(event, '$.deadlineAt') IS NULL OR json_extract(event, '$.deadlineAt') > ?)
             AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ? AND heartbeat > ?))",
-            params![id, owner, now - LEASE_MS], |row| row.get(0))?;
+            params![id, now, owner, now - LEASE_MS], |row| row.get(0))?;
         if let Some(result) = claim.filter(|_| allowed) {
             tx.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation', json(?)) WHERE id = ?",
                 params![result.to_string(), id])?;
@@ -590,7 +607,7 @@ fn read_rule(db: &Connection) -> Result<Option<Rule>> {
             *up = json!(Rule::default().up);
         }
     }
-    let rule: Rule = serde_json::from_value(saved)?;
+    let rule = Rule::from_settings(saved)?;
     Ok(Some(rule.restore_saved()))
 }
 
@@ -643,11 +660,11 @@ mod tests {
         store.save_rule(rule).unwrap();
         let restored = store.rule().unwrap();
         assert_eq!(restored.up, 100.0);
-        assert_eq!(restored.turnover_multiple, 2.0);
+        assert_eq!(restored.turnover_multiple, 5.0);
         assert!(restored.is_valid());
         rule.turnover_multiple = 120.0;
         store.save_rule(rule).unwrap();
-        assert_eq!(store.rule().unwrap().turnover_multiple, 100.0);
+        assert_eq!(store.rule().unwrap().turnover_multiple, 5.0);
     }
 
     #[test]
@@ -664,11 +681,13 @@ mod tests {
         assert!(current.get("down").is_none());
         assert_eq!(current["observation"], json!({"minutes":15,"upPercent":3.0}));
         assert!(!old.continuation.auto_trade);
-        assert_eq!(old.continuation.lookback_hours, 24);
+        assert_eq!(old.continuation.lookback_hours, 12);
         assert_eq!(old.continuation.max_range_percent, 5.0);
         assert_eq!(old.continuation.turnover_multiple, 5.0);
         assert_eq!(old.continuation.stop_loss_percent, 1.0);
         assert_eq!(old.continuation.take_profit_percent, 1.0);
+        assert_eq!(old.continuation.initial_notional, 5.0);
+        assert_eq!(old.continuation.max_round_notional, 20.0);
     }
 
     #[test]
@@ -719,6 +738,7 @@ mod tests {
         store.db().unwrap().execute("INSERT INTO monitor_rule VALUES (1, ?)", [legacy.to_string()]).unwrap();
         let rule = Rule {
             up: 6.5,
+            turnover_multiple: 3.0,
             observation: crate::strategy::ObservationRule { minutes: 22, up_percent: 3.25 },
             ..Rule::default()
         };
@@ -762,6 +782,25 @@ mod tests {
     }
 
     #[test]
+    fn late_alerts_and_late_order_claims_are_rejected() {
+        let store = Store::open_memory().unwrap();
+        let mut rule = Rule { enabled: true, ..Rule::default() };
+        rule.continuation.auto_trade = true;
+        store.save_rule(rule).unwrap();
+        let now = now_ms();
+        store.heartbeat("owner", "connected", now).unwrap();
+        let mut pending = json!({"symbol":"BTCUSDT","time":now,"deadlineAt":now,"continuation":{"status":"pending"}});
+        assert!(!store.confirm("late", &pending, rule, "owner", 0, now).unwrap());
+        let deadline = now + 6_000;
+        pending["deadlineAt"] = json!(deadline);
+        assert!(store.confirm("first", &pending, rule, "owner", 0, now).unwrap());
+        assert!(!store.allow_spike_order("first", "owner", rule, deadline, None).unwrap());
+        assert!(store.allow_spike_order("first", "owner", rule, deadline - 1, None).unwrap());
+        store.finish_spike_evaluation("first", &json!({"status":"timed-out"})).unwrap();
+        assert_eq!(store.status(deadline).unwrap()["records"][0]["event"]["continuation"]["status"], "timed-out");
+    }
+
+    #[test]
     fn a_signal_can_be_claimed_once_and_disarming_interrupts_unclaimed_signals() {
         let store = Store::open_memory().unwrap();
         let mut rule = Rule { enabled: true, ..Rule::default() };
@@ -785,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn breakout_observations_and_order_scores_persist_independently() {
+    fn breakout_observations_protection_errors_and_order_scores_persist_independently() {
         let store = Store::open_memory().unwrap();
         let rule = Rule { enabled: true, ..Rule::default() };
         store.save_rule(rule).unwrap();
@@ -797,18 +836,22 @@ mod tests {
         store.finish_breakout_observation("first", "another owner", &observed).unwrap();
         assert_eq!(store.status(5_000).unwrap()["records"][0]["event"]["breakoutObservation"]["status"], "pending");
         store.finish_breakout_observation("first", "owner", &observed).unwrap();
+        store.save_spike_protection_error("first", "owner", "更新止损超时").unwrap();
         let score = json!({"status":"below-score","score":{"total":30}});
         store.finish_spike_evaluation("first", &score).unwrap();
         let status = store.status(5_000).unwrap();
         let saved = &status["records"][0]["event"];
         assert_eq!(saved["breakoutObservation"], observed);
         assert_eq!(saved["continuation"], score);
+        assert_eq!(saved["protectionError"], "更新止损超时");
 
         assert!(store.confirm("second", &pending, rule, "owner", 0, 5_001).unwrap());
         store.interrupt_breakout_observations("owner").unwrap();
         store.finish_breakout_observation("second", "owner", &observed).unwrap();
+        store.save_spike_protection_error("second", "another owner", "旧后台错误").unwrap();
         let status = store.status(5_001).unwrap();
         assert_eq!(status["records"][0]["event"]["breakoutObservation"]["status"], "interrupted");
+        assert!(status["records"][0]["event"]["protectionError"].is_null());
         assert_eq!(status["records"][1]["event"]["breakoutObservation"], observed);
     }
 

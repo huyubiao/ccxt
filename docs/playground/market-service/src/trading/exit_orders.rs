@@ -16,7 +16,7 @@ use super::{
 };
 
 pub(super) const LIMIT_EXIT: &str = "limit-exit";
-const STOP_LOSS: &str = "stop-loss";
+pub(super) const STOP_LOSS: &str = "stop-loss";
 const TAKE_PROFIT: &str = "take-profit";
 const LOOKUP_GRACE_MS: i64 = 30_000;
 const LIMIT_RETRY_MS: i64 = 10_000;
@@ -64,6 +64,9 @@ impl Trader {
         }
         if trade.status != "open" {
             return Err("这笔交易当前没有可管理的持仓。".into());
+        }
+        if trade.last_spike_level.is_some() {
+            return Err("这笔交易按成交批次自动管理保护单，可使用市价平仓。".into());
         }
         request.action.validate()?;
         let mut core = exchange.lock().await;
@@ -192,6 +195,23 @@ impl Trader {
         core: &mut BinanceusdmCore,
         trade: &mut Trade,
     ) -> TradeResult<()> {
+        if trade.last_spike_level.is_some() {
+            if let Err(error) = self.sync_spike_exits(core, trade, trade.latest_spike_protection, None).await {
+                if trade.spike_stops_cover_remaining() {
+                    trade.error = Some(format!("分批挂单等待核对：{error}"));
+                    return self.save(trade);
+                }
+                if trade.exit_reason.is_none() {
+                    trade.exit_reason = Some("分批止损无法确认，市价平仓".into());
+                }
+                let reason = trade.exit_reason.clone().unwrap_or_default();
+                self.close_locked(core, trade, &reason).await;
+                trade.error = Some(format!("分批保护单设置失败：{error}"));
+                self.save(trade)?;
+                return Err(error);
+            }
+            return Ok(());
+        }
         let Some(percent) = trade.pending_limit_exit_percent else {
             return Ok(());
         };
@@ -285,7 +305,7 @@ impl Trader {
     ) -> TradeResult<()> {
         let (side, amount, mut params) = closing_order(trade, position);
         params["timeInForce"] = json!("GTC");
-        self.submit_exit(core, trade, LIMIT_EXIT, side, amount, price, params)
+        self.submit_exit(core, trade, LIMIT_EXIT, side, amount, price, params, None)
             .await
     }
 
@@ -321,7 +341,7 @@ impl Trader {
         } else {
             let side = trade.side.exit();
             let params = protection_params(trade, kind, price);
-            self.submit_exit(core, trade, kind, side, amount, price, params)
+            self.submit_exit(core, trade, kind, side, amount, price, params, None)
                 .await?;
         }
         if kind == STOP_LOSS {
@@ -340,7 +360,7 @@ impl Trader {
         Ok(())
     }
 
-    async fn submit_exit(
+    pub(super) async fn submit_exit(
         &self,
         core: &mut BinanceusdmCore,
         trade: &mut Trade,
@@ -349,6 +369,7 @@ impl Trader {
         amount: f64,
         price: f64,
         mut params: Value,
+        entry_index: Option<usize>,
     ) -> TradeResult<()> {
         let limit = kind == LIMIT_EXIT;
         let client_id = format!("pg-{}", Uuid::new_v4().simple());
@@ -366,6 +387,7 @@ impl Trader {
             "placed",
         );
         order.limit_price = limit.then_some(price);
+        order.entry_index = entry_index;
         order.client_order_id = Some(client_id);
         let index = trade.orders.len();
         trade.orders.push(order);
@@ -437,6 +459,12 @@ impl Trader {
             if working(order, None) {
                 let _ = self.sync_exit(core, trade, index, false).await;
             }
+            let order = &trade.orders[index];
+            if order.kind == STOP_LOSS && order.spike_stop_triggered() {
+                if let Some(entry_index) = order.entry_index {
+                    let _ = self.cancel_spike_profit(core, trade, entry_index).await;
+                }
+            }
         }
     }
 
@@ -457,7 +485,7 @@ impl Trader {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn sync_exit(
+    pub(super) async fn sync_exit(
         &self,
         core: &mut BinanceusdmCore,
         trade: &mut Trade,
@@ -504,7 +532,15 @@ impl Trader {
         } else {
             order.exchange_id = order_id(&response["algoId"]).or_else(|| order.exchange_id.clone());
             order.error = None;
-            if let Some(id) = order_id(&response["actualOrderId"]) {
+            let child_id = order_id(&response["actualOrderId"]);
+            if order.entry_index.is_some() && order.kind == STOP_LOSS && !order.stop_triggered
+                && (child_id.is_some()
+                    || matches!(response["algoStatus"].as_str(), Some("TRIGGERING" | "TRIGGERED" | "FINISHED")))
+            {
+                order.stop_triggered = true;
+                self.save(trade)?;
+            }
+            if let Some(id) = child_id {
                 let args = [ExchangeValue::from_json(
                     &json!({"symbol":trade.symbol,"orderId":id}),
                 )];
@@ -530,7 +566,7 @@ impl Trader {
                 response["algoStatus"].as_str(),
                 Some("CANCELED" | "EXPIRED" | "REJECTED" | "FINISHED")
             ) {
-                order.status = "canceled".into();
+                trade.orders[index].status = "canceled".into();
             }
         }
         if trade.orders[index] != previous {
@@ -654,7 +690,7 @@ fn position_side(trade: &Trade) -> &'static str {
     }
 }
 
-fn working(order: &TradeOrder, kind: Option<&str>) -> bool {
+pub(super) fn working(order: &TradeOrder, kind: Option<&str>) -> bool {
     order.status == "placed"
         && matches!(order.kind.as_str(), LIMIT_EXIT | STOP_LOSS | TAKE_PROFIT)
         && kind.is_none_or(|kind| order.kind == kind)
@@ -669,7 +705,7 @@ fn protection_params(trade: &Trade, kind: &str, price: f64) -> Value {
     json!({key: price, "positionSide": position_side(trade), "workingType": "MARK_PRICE", "closePosition": true})
 }
 
-fn normalized_price(core: &BinanceusdmCore, symbol: &str, price: f64) -> TradeResult<f64> {
+pub(super) fn normalized_price(core: &BinanceusdmCore, symbol: &str, price: f64) -> TradeResult<f64> {
     if !price.is_finite() || price <= 0.0 {
         return Err("价格必须大于 0。".into());
     }
@@ -770,6 +806,11 @@ fn apply_regular(order: &mut TradeOrder, response: &Value) {
     if let Some(status) = regular_status(response) {
         order.status = status.into();
         order.error = None;
+    }
+    if order.entry_index.is_some() {
+        if let Some(filled) = number(&response["executedQty"]).filter(|qty| *qty > order.filled_amount()) {
+            order.reported_filled = Some(filled);
+        }
     }
     apply_execution(order, response);
 }
@@ -955,6 +996,24 @@ mod tests {
         assert_eq!(stop["closePosition"], true);
         assert!(stop.get("quantity").is_none());
         assert!(stop.get("reduceOnly").is_none());
+    }
+
+    #[test]
+    fn binance_spike_stop_sends_only_its_batch_quantity_in_hedge_mode() {
+        let core = market_client(0.01);
+        let params = json!({"stopLossPrice":98.0,"workingType":"MARK_PRICE",
+            "positionSide":"LONG","isAlgoOrder":true,"closePosition":false});
+        let order = core.parent.create_order_request(
+            ExchangeValue::from("BTC/USDT:USDT"), ExchangeValue::from("market"),
+            ExchangeValue::from("sell"), ExchangeValue::Float(0.125),
+            &[ExchangeValue::Null, ExchangeValue::from_json(&params)],
+        ).to_json();
+        assert_eq!(order["type"], "STOP_MARKET");
+        assert_eq!(order["side"], "SELL");
+        assert_eq!(order["positionSide"], "LONG");
+        assert_eq!(number(&order["quantity"]), Some(0.125));
+        assert_eq!(order["closePosition"], false);
+        assert!(order.get("reduceOnly").is_none());
     }
 
     #[test]

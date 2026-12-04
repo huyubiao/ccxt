@@ -19,7 +19,8 @@ const continuationLabels: Record<ContinuationResult["status"], string> = {
   disabled: "已达标，自动下单关闭", "no-account": "已达标，未连接交易账号", unavailable: "历史行情不足或获取失败",
   "observation-unavailable": "突破观察不可用，跳过下单", "breakout-lost": "突破失守，跳过下单",
   "queue-skipped": "评分队列已满", interrupted: "评估已中断或过期", unknown: "下单结果待核对", failed: "自动下单失败",
-  "flow-unavailable": "告警区间成交不可用，跳过下单", evaluated: "升级评分达标",
+  "timed-out": "开仓超时（6 秒）",
+  "flow-unavailable": "告警区间成交不可用，跳过下单", evaluated: "升级已评估",
 };
 const sideLabels = { long: "多头", short: "空头" };
 const marketStateLabels = { sideways: "异动前横盘", uptrend: "异动前上升趋势" };
@@ -107,17 +108,21 @@ function BreakoutDetails({ observation }: { observation: BreakoutObservation }) 
 function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: readonly Trade[] }) {
   const { continuation: result, breakoutObservation: observation } = row;
   const failure = continuationFailure(row, trades);
-  const label = failure?.label ?? (result ? continuationLabels[result.status] : "走势观察");
-  const { score, side, target, error } = result ?? {};
+  const label = failure?.label ?? (result?.addition && result.status === "ordered"
+    ? "已补仓" : result ? continuationLabels[result.status] : "走势观察");
+  const { score, side, target, plannedNotional, error, addition } = result ?? {};
+  const protectionError = row.protectionError ?? result?.protectionError;
   const flowMaxPoints = (score && "breakoutPoints" in score ? score.flow?.maxPoints : undefined) ?? 35;
   const marketState = score?.marketState;
-  if (!score && !observation && !failure) return result ? label : "—";
+  if (!score && !observation && !failure && !protectionError) return result ? label : "—";
   return <details className={styles.alertContinuation}>
     <summary>{score && `${score.total} 分 · ${side === "long" ? "做多" : "做空"} · `}{label}
       {failure && <span className={styles.alertFailureReason}>{failure.reason}</span>}
     </summary>
     {failure?.followUp && <div>{failure.followUp}</div>}
     {failure?.retries && <div>{failure.retries}</div>}
+    {plannedNotional != null && <div>{addition ? "补仓" : "首报"}计划投入 {formatMarketAmount(plannedNotional)} USDT</div>}
+    {protectionError && <div>更新旧仓止损失败 · {protectionError}</div>}
     {error && error !== failure?.reason && <div>原始错误 · {error}</div>}
     {observation && <BreakoutDetails observation={observation} />}
     {score && ("breakoutPoints" in score ? <>
@@ -168,7 +173,7 @@ function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: reado
       <div>强平 {score.liquidationPoints}/10{score.nearSharePercent === null ? "（缺少估算）" :
         `（${score.dominantSide ? `${sideLabels[score.dominantSide]}占优` : "多空持平"}，同向近价占比 ${formatScorePercent.format(score.nearSharePercent)}%）`}</div>
     </>)}
-    {score && <div>下单门槛 {target} 分</div>}
+    {score && target != null && <div>下单门槛 {target} 分</div>}
   </details>;
 }
 

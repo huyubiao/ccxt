@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  alertDayStart, clampAlertThreshold, clampTurnoverMultiple, DEFAULT_ALERT_OBSERVATION,
-  getTurnoverBaseline, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds,
+  alertDayStart, clampAlertThreshold, DEFAULT_ALERT_OBSERVATION, DEFAULT_TURNOVER_MULTIPLE,
+  getTurnoverBaseline, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds, parseTurnoverMultiple,
   recordPriceLevel,
-  restoreAlertSeconds, restoreAlertThreshold, restoreTurnoverMultiple, settlePriceAlert,
+  restoreAlertSeconds, restoreAlertThreshold, settlePriceAlert,
 } from "./price-alerts.ts";
 
 const checkedVolume = { turnover: 390_000, baseline: 120_000, multiple: 3.25 };
@@ -163,27 +163,25 @@ test("a late turnover response cannot confirm a round that returned to the refer
   assert.equal(state.series.latest.originalReference, 94);
 });
 
-test("observation settings accept integer minutes and a positive upward percentage", () => {
+test("observation settings default each invalid field independently", () => {
   assert.deepEqual(DEFAULT_ALERT_OBSERVATION, { minutes: 15, upPercent: 3 });
   assert.deepEqual(parseAlertObservation("15", "3"), DEFAULT_ALERT_OBSERVATION);
   assert.deepEqual(parseAlertObservation(22, 3.25), { minutes: 22, upPercent: 3.25 });
-  for (const input of [[0, 5], [1.5, 5], [15, ""], [15, Infinity], [15, -5], [15, 101]]) {
-    assert.equal(parseAlertObservation(...input), null);
+  for (const value of ["", " ", "abc", 0, 1.5, 4_294_967_296, null]) {
+    assert.deepEqual(parseAlertObservation(value, 5), { minutes: 15, upPercent: 5 });
+  }
+  for (const value of ["", "abc", Infinity, -5, 0, 101, undefined]) {
+    assert.deepEqual(parseAlertObservation(22, value), { minutes: 22, upPercent: 3 });
   }
 });
 
-test("turnover input clamps numeric values to 2 through 100 times", () => {
-  for (const value of ["0", "-2", "1.99", "2"]) assert.equal(clampTurnoverMultiple(value), 2);
-  assert.equal(clampTurnoverMultiple(" 2.25 "), 2.25);
-  for (const value of ["100", "100.01", "150"]) assert.equal(clampTurnoverMultiple(value), 100);
-  for (const value of ["", " ", "Infinity", "abc"]) assert.equal(clampTurnoverMultiple(value), null);
-});
-
-test("saved turnover settings are clamped to the current limits", () => {
-  assert.equal(restoreTurnoverMultiple("1.25"), 2);
-  assert.equal(restoreTurnoverMultiple("120"), 100);
-  assert.equal(restoreTurnoverMultiple("3.5"), 3.5);
-  assert.equal(restoreTurnoverMultiple(""), null);
+test("turnover defaults to five unless it is between 2 and 100 times", () => {
+  assert.equal(DEFAULT_TURNOVER_MULTIPLE, 5);
+  for (const value of [2, 3.5, 100]) assert.equal(parseTurnoverMultiple(value), value);
+  assert.equal(parseTurnoverMultiple(" 2.25 "), 2.25);
+  for (const value of [null, "", " ", "abc", Infinity, -2, 1.99, 100.01]) {
+    assert.equal(parseTurnoverMultiple(value), 5);
+  }
 });
 
 test("turnover baseline scales the median of 60 complete minutes to the configured window", () => {

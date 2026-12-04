@@ -12,6 +12,8 @@ export type TradeOrder = {
   amount: number;
   triggerPrice: number | null;
   limitPrice?: number | null;
+  entryIndex?: number;
+  spikeExit?: { level: number; triggerTime: number; stop: number; target: number };
   exchangeId: string | null;
   average: number | null;
   execution?: TradeExecution | null;
@@ -24,6 +26,7 @@ export type Trade = {
   id: string;
   strategy: { id: string; name: string };
   roundId?: string;
+  lastSpikeLevel?: number;
   mode: TradingMode;
   symbol: string;
   unifiedSymbol: string;

@@ -4,10 +4,11 @@ export const MAX_ALERT_SECONDS = 300;
 export const MIN_ALERT_PERCENT = 2;
 export const MAX_ALERT_PERCENT = 100;
 export const DEFAULT_ALERT_PERCENT = 5;
-export const DEFAULT_TURNOVER_MULTIPLE = 3;
+export const DEFAULT_TURNOVER_MULTIPLE = 5;
 export const MIN_TURNOVER_MULTIPLE = 2;
 export const MAX_TURNOVER_MULTIPLE = 100;
 export const TURNOVER_BASELINE_MINUTES = 60;
+export const ALERT_DEADLINE_MS = 6_000;
 export const ALERT_DAY_MS = 24 * 60 * 60 * 1000;
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MAX_U32 = 0xffffffff;
@@ -48,7 +49,7 @@ export type SpikeRecord = {
   seconds: number;
   level: number;
   requiredMultiple: number | null;
-  status: "pending" | "alerted" | "upgraded" | "below-threshold" | "unavailable" | "skipped" | "interrupted";
+  status: "pending" | "alerted" | "upgraded" | "below-threshold" | "unavailable" | "timed-out" | "skipped" | "interrupted";
   volume?: AlertVolume;
 };
 
@@ -67,26 +68,30 @@ function readAlertNumber(value: string): number | null {
   return value.trim() && Number.isFinite(number) ? number : null;
 }
 
-export function parseAlertObservation(minutesInput: unknown, upInput: unknown): AlertObservationRule | null {
-  const read = (value: unknown) => typeof value === "string" ? readAlertNumber(value) : typeof value === "number" ? value : null;
-  const minutes = read(minutesInput);
-  const upPercent = read(upInput);
-  if (minutes === null || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_U32 ||
-      upPercent === null || !(upPercent > 0 && upPercent <= MAX_ALERT_PERCENT)) return null;
-  return { minutes, upPercent };
+export function monitorNumberOrDefault(input: unknown, fallback: number, isValid: (value: number) => boolean): number {
+  const value = typeof input === "string" ? readAlertNumber(input) : typeof input === "number" ? input : null;
+  return value !== null && Number.isFinite(value) && isValid(value) ? value : fallback;
+}
+
+export function isMonitorPeriod(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= MAX_U32;
+}
+
+export function parseAlertObservation(minutesInput: unknown, upInput: unknown): AlertObservationRule {
+  return {
+    minutes: monitorNumberOrDefault(minutesInput, DEFAULT_ALERT_OBSERVATION.minutes, isMonitorPeriod),
+    upPercent: monitorNumberOrDefault(upInput, DEFAULT_ALERT_OBSERVATION.upPercent,
+      (value) => value > 0 && value <= MAX_ALERT_PERCENT),
+  };
 }
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
-export function clampTurnoverMultiple(value: string): number | null {
-  const multiple = readAlertNumber(value);
-  return multiple === null ? null : clamp(multiple, MIN_TURNOVER_MULTIPLE, MAX_TURNOVER_MULTIPLE);
-}
-
-export function restoreTurnoverMultiple(value: string): number | null {
-  return Number(value) > 1 ? clampTurnoverMultiple(value) : null;
+export function parseTurnoverMultiple(input: unknown): number {
+  return monitorNumberOrDefault(input, DEFAULT_TURNOVER_MULTIPLE,
+    (value) => value >= MIN_TURNOVER_MULTIPLE && value <= MAX_TURNOVER_MULTIPLE);
 }
 
 export function getTurnoverBaseline(minutes: (number | undefined)[], seconds: number): number | null {
