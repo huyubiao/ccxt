@@ -39,7 +39,7 @@ use exit_orders::{execution_uncertain, LIMIT_EXIT};
 pub(crate) use add_entry::PreparedIncrease;
 
 pub const LIVE_CONFIRMATION: &str = "YES_I_UNDERSTAND_REAL_MONEY";
-pub(crate) const ENTRY_DEADLINE_ERROR: &str = "开仓超时：价格触发后 6 秒内未能提交订单。";
+pub(crate) const ENTRY_DEADLINE_ERROR: &str = "开仓超时：价格触发后 8 秒内未能提交订单。";
 const ENTRY_RISK_CHECK_DELAY_MS: i64 = 2_500;
 const MAX_PREPARED_RISK_AGE_MS: i64 = 3_500;
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -1591,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn spike_order_sends_the_original_trigger_and_refuses_to_start_at_the_deadline() {
         let trigger = 1_795_000_000_000;
-        let deadline = trigger + SPIKE_DEADLINE_MS;
+        let deadline = trigger + 8_000;
         assert_eq!(
             spike_order_params("pg-fixture", Side::Long, Some(trigger), deadline).unwrap_err(),
             ENTRY_DEADLINE_ERROR,
@@ -1612,7 +1612,7 @@ mod tests {
         place_market(&mut core, "BTC/USDT:USDT", "buy", 0.001, params).await.unwrap();
         let body = core.last_request_body.as_str().unwrap();
         assert!(body.split('&').any(|item| item == format!("timestamp={trigger}")));
-        assert!(body.split('&').any(|item| item == "recvWindow=6000"));
+        assert!(body.split('&').any(|item| item == "recvWindow=8000"));
     }
 
     #[test]

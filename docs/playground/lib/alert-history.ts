@@ -10,7 +10,7 @@ export const spikeStatusLabels: Record<SpikeRecord["status"], string> = {
   upgraded: "成交额已达标，告警已升级",
   "below-threshold": "成交额未达标",
   unavailable: "成交额数据不足或查询失败",
-  "timed-out": "告警确认超时（6 秒）",
+  "timed-out": "告警确认超时",
   skipped: "队列已满，未核验",
   interrupted: "核验已中断",
 };

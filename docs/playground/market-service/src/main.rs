@@ -1,4 +1,5 @@
 mod binance;
+mod clock;
 mod holders;
 mod liquidation;
 mod markets;
@@ -16,9 +17,10 @@ mod volume;
 
 use std::io::Write;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpListener;
+
+pub(crate) use clock::now_ms;
 
 const HTTP_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
@@ -44,6 +46,9 @@ async fn main() -> store::Result<()> {
         None
     };
     let binance = Arc::new(binance::Binance::new());
+    if local_settings {
+        clock::calibrate(&binance).await;
+    }
     let notifier = Arc::new(notifications::Notifier::new(local_settings)?);
     let store = local_settings
         .then(store::Store::open_default)
@@ -97,11 +102,4 @@ async fn main() -> store::Result<()> {
     }
     served?;
     Ok(())
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }

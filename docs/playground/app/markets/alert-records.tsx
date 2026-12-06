@@ -19,7 +19,7 @@ const continuationLabels: Record<ContinuationResult["status"], string> = {
   disabled: "已达标，自动下单关闭", "no-account": "已达标，未连接交易账号", unavailable: "历史行情不足或获取失败",
   "observation-unavailable": "突破观察不可用，跳过下单", "breakout-lost": "突破失守，跳过下单",
   "queue-skipped": "评分队列已满", interrupted: "评估已中断或过期", unknown: "下单结果待核对", failed: "自动下单失败",
-  "timed-out": "开仓超时（6 秒）",
+  "timed-out": "开仓超时",
   "flow-unavailable": "告警区间成交不可用，跳过下单", evaluated: "升级已评估",
 };
 const sideLabels = { long: "多头", short: "空头" };

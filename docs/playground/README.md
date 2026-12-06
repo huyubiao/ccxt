@@ -466,7 +466,7 @@ entire interval. The local monitor buffers up to 16 Binance contracts ranked
 by 24-hour quote turnover. After a gap or during warmup, it reads up to 80
 pages of aggregate trades per partial minute from Binance. The local monitor
 starts turnover verification and read-only entry preparation together. The
-first alert must be confirmed within six seconds of the price trigger. If it
+first alert must be confirmed within eight seconds of the price trigger. If it
 exceeds that deadline, the alert record shows a confirmation timeout.
 Blank or invalid observation settings and turnover multiples revert to their
 individual defaults when leaving the field or saving. The form sets an
@@ -587,7 +587,9 @@ of history on disk.
 按标记价将数量向下对齐到交易所步长。预算内无法满足最小名义金额或数量时跳过。市价成交金额会随实际成交价变化。
 自动下单默认关闭。登录或登出后需要重新开启。
 价格触发后并行核验成交额、准备评分和读取开仓所需的账号与风险数据。走势仍使用完整的 5 秒窗口。
-开仓和补仓都必须在价格触发后 6 秒内提交。5 秒内无成交、历史行情无法确认、行情已回到参考价或提交超时时跳过。
+本地行情服务启动时尝试从币安 USDⓈ-M 获取服务器时间，并在本次运行中用该时间基准判断告警和提交截止。
+校准结果会写入启动日志。取不到服务器时间时，服务沿用系统时间启动。
+开仓和补仓都必须在价格触发后 8 秒内提交。5 秒内无成交、历史行情无法确认、行情已回到参考价或提交超时时跳过。
 超过时限的请求会被交易所的签名时限拒绝，已经提交的订单继续核对成交结果。
 同一轮升级的主动成交和成交额奖励按实际告警区间重新计算。展开 **告警记录 → 延续评分与下单** 可查看买卖占比、
 突破状态、评分和下单结果。强平估算可在 **币种深度调研** 查看。已提交的交易可在 **下单记录** 查看。

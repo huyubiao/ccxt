@@ -116,12 +116,12 @@ test("alert and entry timeouts are reported separately in the alert records", ()
   const spike = { symbol: "BTCUSDT", level: 1, time: 1, price: 105, previous: 100, change: 5, threshold: 5,
     seconds: 30, requiredMultiple: 5, status: "alerted" };
   const records = mergeAlertHistory([], [{ ...spike, time: 2, status: "timed-out" }, spike], [{
-    event: { ...spike, continuation: { status: "timed-out", error: "价格触发后 6 秒内未能提交订单。" } },
+    event: { ...spike, continuation: { status: "timed-out", error: "价格触发后 8 秒内未能提交订单。" } },
   }]);
   const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-  assert.match(html, /告警确认超时（6 秒）/);
-  assert.match(html, /开仓超时（6 秒）/);
-  assert.match(html, /价格触发后 6 秒内未能提交订单/);
+  assert.match(html, /告警确认超时/);
+  assert.match(html, /开仓超时/);
+  assert.match(html, /价格触发后 8 秒内未能提交订单/);
 });
 
 test("an upgrade can report a stop replacement error independently of scoring", () => {

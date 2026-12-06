@@ -65,6 +65,7 @@ impl ExchangeSymbol {
 
 #[derive(Clone, Copy)]
 pub enum Endpoint {
+    ServerTime,
     ExchangeInfo,
     Klines,
     AggregateTrades,
@@ -109,6 +110,7 @@ impl Binance {
         let args = [ExchangeValue::from_json(&query)];
         let response = call_typed(async {
             match endpoint {
+                Endpoint::ServerTime => rest.fapi_public_get_time(&args).await,
                 Endpoint::ExchangeInfo => rest.fapi_public_get_exchange_info(&args).await,
                 Endpoint::Klines => rest.fapi_public_get_klines(&args).await,
                 Endpoint::AggregateTrades => rest.fapi_public_get_agg_trades(&args).await,
