@@ -180,9 +180,9 @@ async fn request_listen_key(trader: &Trader, revision: Uuid, start: bool) -> Opt
     let mut core = account.exchange.as_ref()?.lock().await;
     let args = [empty()];
     let response = if start {
-        typed(core.fapi_private_post_listen_key(&args)).await
+        typed(core.core.fapi_private_post_listen_key(&args)).await
     } else {
-        typed(core.fapi_private_put_listen_key(&args)).await
+        typed(core.core.fapi_private_put_listen_key(&args)).await
     };
     Some(response.ok()?.to_json())
 }
@@ -240,7 +240,7 @@ impl Trader {
                     self.cancel_spike_profit(&mut core, &mut trade, batch).await
                 }
                 Change::ProfitFilled(_) => {
-                    self.sync_spike_exits(&mut core, &mut trade, None, Some(batch))
+                    self.sync_spike_exits(&mut core, &mut trade, Some(batch))
                         .await
                 }
             };
@@ -365,6 +365,7 @@ mod tests {
                 let body = axum::body::to_bytes(request.into_body(), 8192).await.unwrap();
                 let body = std::str::from_utf8(&body).unwrap();
                 let response = match (method, uri.path()) {
+                    (Method::GET, "/time") => json!({"serverTime":crate::clock::system_time_ms()}),
                     (Method::GET, "/premiumIndex") => json!({"markPrice":"108"}),
                     (Method::DELETE, "/algoOrder") => {
                         assert!(uri.query().unwrap_or_default().contains("algoId=231") || body.contains("algoId=231"));
@@ -402,10 +403,10 @@ mod tests {
         let revision = {
             let account = trader.account.read().await;
             let mut core = account.exchange.as_ref().unwrap().lock().await;
-            core.urls =
+            core.core.urls =
                 ExchangeValue::from_json(&json!({"api":{"fapiPrivate":url,"fapiPublic":url}}));
             ExchangeBase::set_markets(
-                &mut *core,
+                &mut core.core,
                 ExchangeValue::from_json(&json!([{
                     "id":"BTCUSDT","symbol":"BTC/USDT:USDT","base":"BTC","quote":"USDT","settle":"USDT",
                     "type":"swap","swap":true,"linear":true,"contract":true,
@@ -415,7 +416,9 @@ mod tests {
             );
             account.revision
         };
-        trader.save(&two_batches()).unwrap();
+        let mut trade = two_batches();
+        trade.deadline = Some(1000 + 30 * 60 * 1000);
+        trader.save(&trade).unwrap();
         for update in [
             json!({"e":"ORDER_TRADE_UPDATE","o":{"o":"LIMIT","x":"TRADE","i":641,"s":"BTCUSDT","S":"SELL","ps":"LONG","z":"3"}}),
             json!({"e":"ALGO_UPDATE","o":{"o":"STOP_MARKET","X":"TRIGGERING","aid":232,"s":"BTCUSDT","S":"SELL","ps":"LONG"}}),
@@ -430,6 +433,7 @@ mod tests {
             ["cancel stop 231", "place stop for 7", "cancel limit 642"]
         );
         let trade = trader.load("round").unwrap();
+        assert_eq!(trade.status, "open");
         assert_eq!(trade.orders[1].status, "canceled");
         assert_eq!(trade.orders[3].status, "placed");
         assert_eq!(trade.orders[5].status, "canceled");

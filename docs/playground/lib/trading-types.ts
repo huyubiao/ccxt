@@ -40,7 +40,7 @@ export type Trade = {
   stopLossPercent: number;
   takeProfitPercent: number;
   pendingLimitExitPercent?: number;
-  deadline: number;
+  deadline: number | null;
   status: TradeStatus;
   openedAt: number;
   closedAt: number | null;
@@ -62,6 +62,7 @@ export type TradingBalance = {
 export type TradingStatus = {
   mode: TradingMode;
   accountRevision: string;
+  logoutBlockedByStrategy?: boolean;
   enabled: boolean;
   problem: string | null;
   limits: { maxNotional: number; maxOpenTrades: number; maxLeverage: number };

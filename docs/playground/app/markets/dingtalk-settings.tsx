@@ -5,7 +5,7 @@ import styles from "./markets.module.css";
 
 export default function DingTalkSettings({
   config, configMessage, canConfigure, saving, saveMessage, saveSettings,
-  testing, testNotification, testMessage, alertMessage,
+  testing, testNotification, testMessage,
 }: ReturnType<typeof useStrategyNotifications>) {
   const [editing, setEditing] = useState(false);
   const configured = config === "ready" || config === "paused";
@@ -69,7 +69,6 @@ export default function DingTalkSettings({
         </form>
       )}
       {!testing && testMessage && <p role="status">测试推送：{testMessage}</p>}
-      {alertMessage && <p role="status">最近一次告警推送：{alertMessage}</p>}
     </section>
   );
 }

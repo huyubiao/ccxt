@@ -1,17 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  alertDayStart, clampAlertThreshold, DEFAULT_ALERT_OBSERVATION, DEFAULT_TURNOVER_MULTIPLE,
-  getTurnoverBaseline, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds, parseTurnoverMultiple,
+  alertDayStart, clampAlertThreshold, DEFAULT_ALERT_OBSERVATION,
+  getSpikeSymbols, parseAlertObservation, parseAlertSeconds,
   recordPriceLevel,
-  restoreAlertSeconds, restoreAlertThreshold, settlePriceAlert,
+  restoreAlertSeconds, restoreAlertThreshold,
 } from "./price-alerts.ts";
 
-const checkedVolume = { turnover: 390_000, baseline: 120_000, multiple: 3.25 };
-
-function confirmFirst(state, trigger, confirmedAt = trigger.move.sample.time) {
-  settlePriceAlert(state, trigger.pending, { volume: checkedVolume, confirmedAt });
-}
+test("the spike monitor excludes BTCUSDT and ETHUSDT by exact contract ID", () => {
+  const contracts = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ETHFIUSDT"].map((id) => ({ id }));
+  assert.deepEqual(getSpikeSymbols(contracts), new Set(["SOLUSDT", "ETHFIUSDT"]));
+});
 
 test("alert daily changes use the Beijing calendar day of the trigger", () => {
   const midnight = Date.UTC(2026, 10, 23, 16);
@@ -20,27 +19,23 @@ test("alert daily changes use the Beijing calendar day of the trigger", () => {
   assert.equal(alertDayStart(midnight + 12 * 3_600_000), midnight);
 });
 
-test("observation levels use the original reference even when the first trigger overshoots", () => {
+test("price alone starts the round and upgrades use its original reference", () => {
   const state = { samples: [] };
   const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30);
   assert.equal(tick(1000, 100), null);
   const first = tick(11000, 108);
-  assert.equal(first.needsTurnover, true);
-  assert.equal(first.move.level, 1);
-  assert.equal(first.move.target, 105);
-  confirmFirst(state, first);
-  assert.equal(state.series.latest, first.move);
+  assert.equal(first.level, 1);
+  assert.equal(first.target, 105);
+  assert.equal(state.series.latest, first);
   assert.equal(tick(40000, 109.2726), null);
   const second = tick(95000, 109.2727);
-  assert.equal(second.needsTurnover, false);
-  assert.equal(second.move.level, 2);
-  assert.ok(Math.abs(second.move.previous - 106.09) < 1e-10);
-  assert.ok(Math.abs(second.move.target - 109.2727) < 1e-10);
-  assert.equal(second.move.threshold, 3);
-  assert.deepEqual(second.volume, checkedVolume);
-  assert.equal(second.move.originalReference, 100);
+  assert.equal(second.level, 2);
+  assert.ok(Math.abs(second.previous - 106.09) < 1e-10);
+  assert.ok(Math.abs(second.target - 109.2727) < 1e-10);
+  assert.equal(second.threshold, 3);
+  assert.equal(second.originalReference, 100);
   assert.equal(tick(150000, 112.5508), null);
-  assert.equal(tick(151000, 112.550881).move.level, 3);
+  assert.equal(tick(151000, 112.550881).level, 3);
 });
 
 test("fast rises can skip levels, including the first alert", () => {
@@ -50,69 +45,29 @@ test("fast rises can skip levels, including the first alert", () => {
   assert.equal(tick(1000, 150), null);
   assert.equal(tick(1500, 100), null);
   const first = tick(2000, 116);
-  assert.equal(first.move.level, 3);
-  assert.equal(first.needsTurnover, true);
-  confirmFirst(state, first);
+  assert.equal(first.level, 3);
   const next = tick(3000, 128);
-  assert.equal(next.move.level, 5);
-  assert.equal(next.needsTurnover, false);
+  assert.equal(next.level, 5);
 });
 
-test("observation starts at confirmation and uses only subsequent prices for upgrades", () => {
-  const state = { samples: [] };
-  const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30);
-  tick(1000, 100);
-  const first = tick(2000, 108);
-  assert.equal(tick(3000, 116), null);
-  assert.equal(tick(2500, 125), null);
-  assert.equal(tick(4000, 110), null);
-  assert.equal(state.series, undefined);
-  confirmFirst(state, first, 5000);
-  assert.equal(state.series.latest, first.move);
-  assert.equal(tick(4500, 122), null);
-  const next = tick(6000, 110.25);
-  assert.equal(next.needsTurnover, false);
-  assert.equal(next.move.level, 2);
-});
-
-test("a failed turnover check allows a fresh short-window trigger immediately", () => {
-  const state = { samples: [] };
-  const rule = { ...DEFAULT_ALERT_OBSERVATION, minutes: 1 };
-  const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30, rule);
-  tick(1000, 100);
-  const first = tick(2000, 105);
-  assert.equal(tick(3000, 110.25), null);
-  settlePriceAlert(state, first.pending, null);
-  confirmFirst(state, first);
-  assert.equal(state.series, undefined);
-  const next = tick(4000, 116);
-  assert.equal(next.needsTurnover, true);
-  assert.equal(next.move.level, 1);
-  assert.equal(next.move.originalReference, 110.25);
-});
-
-test("each upgrade resets the configured deadline and expiry requires a fresh check", () => {
+test("each upgrade resets the configured deadline and expiry starts a fresh round", () => {
   const state = { samples: [] };
   const rule = { minutes: 2, upPercent: 5 };
   const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30, rule);
   tick(1000, 100);
   const first = tick(2000, 108);
-  confirmFirst(state, first, 5000);
-  assert.equal(tick(124999, 111).move.level, 2);
+  assert.equal(first.level, 1);
+  assert.equal(tick(121999, 111).level, 2);
   assert.equal(tick(125000, 112), null);
-  assert.equal(tick(200000, 115.7625).move.level, 3);
+  assert.equal(tick(200000, 115.7625).level, 3);
   assert.equal(tick(319998, 101), null);
   assert.equal(tick(319999, 115.7625), null);
   assert.equal(state.series.latest.level, 3);
   assert.equal(tick(320000, 121.56), null);
   assert.equal(state.series, undefined);
   const next = tick(321000, 128);
-  assert.equal(next.needsTurnover, true);
-  assert.equal(next.move.level, 1);
-  assert.equal(next.move.originalReference, 121.56);
-  confirmFirst(state, first);
-  assert.equal(state.series, undefined);
-  confirmFirst(state, next);
+  assert.equal(next.level, 1);
+  assert.equal(next.originalReference, 121.56);
   assert.equal(state.series.latest.level, 1);
 });
 
@@ -122,16 +77,14 @@ test("compounded observation bands ignore declines and restart after returning t
   const tick = (time, price) => recordPriceLevel(state, { time, price }, 3, 30, observation);
   tick(1000, 100);
   const first = tick(2000, 103);
-  assert.equal(first.move.level, 1);
-  confirmFirst(state, first);
+  assert.equal(first.level, 1);
   assert.equal(tick(3000, 103.9), null);
   for (const [time, price, level] of [[4000, 104, 2], [96000, 108.16, 3]]) {
     const upgrade = tick(time, price);
-    assert.equal(upgrade.move.level, level);
-    assert.equal(upgrade.move.threshold, 4);
-    assert.equal(upgrade.move.originalReference, 100);
-    assert.equal(upgrade.move.observationMinutes, 8);
-    assert.equal(upgrade.needsTurnover, false);
+    assert.equal(upgrade.level, level);
+    assert.equal(upgrade.threshold, 4);
+    assert.equal(upgrade.originalReference, 100);
+    assert.equal(upgrade.observationMinutes, 8);
   }
   assert.equal(tick(97000, 101), null);
   assert.equal(tick(98000, 108.16), null);
@@ -140,27 +93,8 @@ test("compounded observation bands ignore declines and restart after returning t
   assert.equal(tick(100000, 97), null);
   assert.equal(tick(101000, 90), null);
   const next = tick(102000, 92.7);
-  assert.equal(next.needsTurnover, true);
-  assert.equal(next.move.threshold, 3);
-  assert.equal(next.move.originalReference, 90);
-});
-
-test("a late turnover response cannot confirm a round that returned to the reference", () => {
-  const state = { samples: [] };
-  const rule = { ...DEFAULT_ALERT_OBSERVATION, minutes: 1 };
-  const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30, rule);
-  tick(1000, 100);
-  const old = tick(2000, 105);
-  assert.equal(tick(3000, 99), null);
-  assert.equal(state.series, undefined);
-  assert.equal(tick(4000, 94), null);
-  const next = tick(5000, 99);
-  assert.equal(next.move.threshold, 5);
-  confirmFirst(state, old);
-  settlePriceAlert(state, old.pending, null);
-  assert.equal(state.series, undefined);
-  confirmFirst(state, next);
-  assert.equal(state.series.latest.originalReference, 94);
+  assert.equal(next.threshold, 3);
+  assert.equal(next.originalReference, 90);
 });
 
 test("observation settings default each invalid field independently", () => {
@@ -175,31 +109,6 @@ test("observation settings default each invalid field independently", () => {
   }
 });
 
-test("turnover defaults to five unless it is between 2 and 100 times", () => {
-  assert.equal(DEFAULT_TURNOVER_MULTIPLE, 5);
-  for (const value of [2, 3.5, 100]) assert.equal(parseTurnoverMultiple(value), value);
-  assert.equal(parseTurnoverMultiple(" 2.25 "), 2.25);
-  for (const value of [null, "", " ", "abc", Infinity, -2, 1.99, 100.01]) {
-    assert.equal(parseTurnoverMultiple(value), 5);
-  }
-});
-
-test("turnover baseline scales the median of 60 complete minutes to the configured window", () => {
-  const minutes = [...Array(30).fill(200), ...Array(29).fill(100), 1_000_000,];
-  assert.equal(getTurnoverBaseline(minutes, 30), 100);
-  assert.equal(getTurnoverBaseline(minutes, 300), 1000);
-  assert.equal(getTurnoverBaseline([...minutes.slice(0, -1), undefined], 60), null);
-  assert.equal(getTurnoverBaseline(minutes.slice(1), 60), null);
-  assert.equal(getTurnoverBaseline(Array(60).fill(0), 60), null);
-});
-
-test("turnover multiples distinguish missing data from a measured zero", () => {
-  assert.equal(getTurnoverMultiple({ turnover: 300, baseline: 100 }), 3);
-  assert.equal(getTurnoverMultiple({ turnover: 0, baseline: 100 }), 0);
-  assert.equal(getTurnoverMultiple({ turnover: null, baseline: 100 }), null);
-  assert.equal(getTurnoverMultiple({ turnover: 300, baseline: null }), null);
-  assert.equal(getTurnoverMultiple({ turnover: 300, baseline: 0 }), null);
-});
 
 test("threshold inputs clamp to the upward range and support percent formatting", () => {
   assert.equal(clampAlertThreshold("+3.5"), 3.5);
@@ -230,8 +139,7 @@ test("upward thresholds use the earlier low and ignore out-of-order ticks", () =
   assert.equal(tick(2000, 40), null);
   assert.equal(tick(1500, 1), null);
   const alert = tick(3000, 50);
-  assert.equal(alert.move.originalReference, 40);
-  assert.equal(alert.needsTurnover, true);
+  assert.equal(alert.originalReference, 40);
 });
 
 test("the upward threshold includes an exact trigger at the window boundary", () => {
@@ -239,7 +147,7 @@ test("the upward threshold includes an exact trigger at the window boundary", ()
     const time = 1000 + seconds * 1000;
     const state = { samples: [] };
     recordPriceLevel(state, { time: 1000, price: baseline }, threshold, seconds);
-    assert.equal(recordPriceLevel(state, { time, price: target }, threshold, seconds).needsTurnover, true);
+    assert.equal(recordPriceLevel(state, { time, price: target }, threshold, seconds)?.level, 1);
 
     const expired = { samples: [] };
     recordPriceLevel(expired, { time: 1000, price: baseline }, threshold, seconds);

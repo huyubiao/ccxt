@@ -5,9 +5,9 @@ mod liquidation;
 mod markets;
 mod monitor;
 mod notifications;
-mod recent_trades;
 mod research;
 mod routes;
+mod spike_log;
 mod spike_trade;
 mod store;
 mod strategy;
@@ -47,6 +47,10 @@ async fn main() -> store::Result<()> {
     };
     let binance = Arc::new(binance::Binance::new());
     if local_settings {
+        match spike_log::start() {
+            Ok(path) => eprintln!("异动策略日志：{}", path.display()),
+            Err(error) => eprintln!("无法打开异动策略日志：{error}"),
+        }
         clock::calibrate(&binance).await;
     }
     let notifier = Arc::new(notifications::Notifier::new(local_settings)?);
@@ -56,7 +60,9 @@ async fn main() -> store::Result<()> {
         .map(Arc::new);
     // Order execution needs the local database and the token-protected routes.
     let trader = store.as_ref().map(|store| {
-        let settings = trading::Settings::load(&store.trading_account_path());
+        let settings = store.trading_account_path().map_or_else(trading::Settings::from_env, |path| {
+            trading::Settings::load(&path)
+        });
         match &settings.problem {
             Some(problem) => eprintln!("下单未开启：{problem}"),
             None => eprintln!("下单模式：{:?}，单笔上限 {} USDT", settings.mode, settings.max_notional),
@@ -69,17 +75,18 @@ async fn main() -> store::Result<()> {
     });
     let app = routes::router(binance.clone(), store.clone(), notifier.clone(), trader.clone(), token)?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let notifications = store.as_ref().map(|store| tokio::spawn(
+        notifications::supervise(Arc::clone(store), notifier, stopped.clone()),
+    ));
     let trading = trader.as_ref().map(|trader| tokio::spawn(trading::supervise(Arc::clone(trader), stopped.clone())));
     let worker = store.zip(trader).map(|(store, trader)| {
         let evaluator = Arc::new(spike_trade::Evaluator {
-            store: Arc::clone(&store), binance: Arc::clone(&binance), trader,
+            store: Arc::clone(&store), binance: Arc::new(binance::Binance::new()), trader,
             stop: stopped.clone(), slots: tokio::sync::Semaphore::new(2),
-            market_state_lock: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(monitor::supervise(
             store,
             Arc::clone(&binance),
-            Arc::clone(&notifier),
             evaluator,
             stopped,
         ))
@@ -100,6 +107,10 @@ async fn main() -> store::Result<()> {
     if let Some(trading) = trading {
         trading.await?;
     }
+    if let Some(notifications) = notifications {
+        notifications.await?;
+    }
+    spike_log::flush().await;
     served?;
     Ok(())
 }

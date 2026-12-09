@@ -60,9 +60,122 @@
 .alertTable input[type="checkbox"] { margin: 0; accent-color: hsl(var(--brand)); vertical-align: middle; }
 .alertSelectAll { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .alertSelectAll:has(input:disabled) { cursor: default; }
-.alertContinuation { min-width: 150px; max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
-.alertContinuation summary { cursor: pointer; }
+.alertContinuation {
+  min-width: 150px;
+  max-width: 260px;
+  margin-inline-start: auto;
+  font-family: var(--sans);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.alertScoreButton, .alertScoreHeader button {
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+}
+.alertScoreButton {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 8px;
+  font: inherit;
+  text-align: left;
+}
+.alertScoreButton::after {
+  content: "";
+  flex: 0 0 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 1px 1px 0 0;
+  transform: rotate(45deg);
+}
+.alertScoreButton:hover, .alertScoreHeader button:hover { background: hsl(var(--accent)); }
+.alertScoreButton:focus-visible, .alertScoreHeader button:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 .alertFailureReason { display: block; margin-top: 3px; color: hsl(var(--destructive)); }
+.alertScoreDialog {
+  width: min(820px, calc(100% - 24px));
+  max-height: min(760px, calc(100dvh - 24px));
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  box-shadow: 0 16px 56px #0004;
+}
+.alertScoreDialog::backdrop { background: #0008; }
+.alertScoreHeader {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid hsl(var(--border));
+  background: hsl(var(--card));
+}
+.alertScoreHeader h3 { margin: 0 0 5px; font-size: 18px; }
+.alertScoreHeader h3 + div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.alertScoreHeader time { color: hsl(var(--muted-foreground)); }
+.alertScoreHeader button { flex-shrink: 0; padding: 5px 10px; font-size: 13px; }
+.alertScoreBody { display: grid; gap: 14px; padding: 16px 20px 20px; }
+.alertScoreOverview {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: hsl(var(--card-muted));
+}
+.alertScoreOverview dt, .alertScoreMetrics dt { color: hsl(var(--muted-foreground)); }
+.alertScoreOverview dt { margin-bottom: 3px; font-size: 12px; }
+.alertScoreOverview dd, .alertScoreMetrics dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.alertScoreOverview dd { font-size: 15px; line-height: 1.45; }
+.alertScoreOverview strong { font-size: 18px; }
+.alertScoreFailure {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: hsl(var(--destructive-bg));
+  color: hsl(var(--destructive));
+  overflow-wrap: anywhere;
+}
+.alertScoreGroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 12px; }
+.alertScoreGroup { min-width: 0; border: 1px solid hsl(var(--border)); border-radius: var(--radius); }
+.alertScoreGroup header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 46px;
+  padding: 8px 12px;
+}
+.alertScoreGroup header h4 { margin: 0; font-size: 14px; line-height: 1.4; }
+.alertScoreGroup header strong {
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: hsl(var(--brand) / .11);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.alertScoreMetrics { margin: 0; font-size: 13px; line-height: 1.5; }
+.alertScoreMetrics > div {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 10px;
+  padding: 7px 12px;
+  border-top: 1px solid hsl(var(--border));
+}
 .monitorSettings { padding: 16px; }
 .monitorSettings p { margin: 10px 0 0; color: hsl(var(--muted-foreground)); font-size: 13px; }
 .monitorForm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -511,7 +624,9 @@
 .tradePositionControls small { color: hsl(var(--muted-foreground)); }
 .tradeDetailGrid dt { color: hsl(var(--muted-foreground)); font-size: 12px; }
 .tradeDetailGrid dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
+.tradeErrorDetail { grid-column: 1 / -1; }
 .tradeOrders { margin-top: 12px; }
 .tradeOrders ul { margin: 4px 0 0; padding-inline-start: 20px; }
+.tradeOrderRawError { display: block; color: hsl(var(--muted-foreground)); }
 .tradePagination { margin-top: 12px; color: hsl(var(--muted-foreground)); font-size: 13px; }
 .tradeFeeNote { margin: 12px 0 0; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.5; }

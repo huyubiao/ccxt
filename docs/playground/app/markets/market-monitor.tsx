@@ -2,17 +2,15 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { mergeAlertHistory, readSpikeRecords, retainSpikeRecords, saveSpikeRecords } from "@/lib/alert-history";
-import { apiUrl } from "@/lib/basePath";
 import { getContractCoins, type MarketInstrument } from "@/lib/market-lookup";
 import {
-  ALERT_DEADLINE_MS, DEFAULT_ALERT_OBSERVATION, DEFAULT_ALERT_PERCENT, DEFAULT_ALERT_SECONDS, DEFAULT_TURNOVER_MULTIPLE, MAX_ALERT_PERCENT, MAX_ALERT_SECONDS, MAX_TURNOVER_MULTIPLE,
-  MIN_ALERT_PERCENT, MIN_ALERT_SECONDS, MIN_TURNOVER_MULTIPLE,
-  clampAlertThreshold, getTurnoverMultiple, parseAlertObservation, parseAlertSeconds, parseTurnoverMultiple,
-  recordPriceLevel, restoreAlertSeconds, restoreAlertThreshold, settlePriceAlert, spikeKey,
-  type AlertObservationRule, type AlertTurnover, type AlertVolume,
-  type LeveledPriceState, type PendingPriceAlert, type PriceAlertLevel, type SpikeIdentity, type SpikeRecord,
+  DEFAULT_ALERT_OBSERVATION, DEFAULT_ALERT_PERCENT, DEFAULT_ALERT_SECONDS, MAX_ALERT_PERCENT, MAX_ALERT_SECONDS,
+  MIN_ALERT_PERCENT, MIN_ALERT_SECONDS,
+  clampAlertThreshold, getSpikeSymbols, parseAlertObservation, parseAlertSeconds,
+  recordPriceLevel, restoreAlertSeconds, restoreAlertThreshold, spikeKey,
+  type AlertObservationRule,
+  type LeveledPriceState, type PriceAlertLevel, type SpikeIdentity, type SpikeRecord,
 } from "@/lib/price-alerts";
-import { createMarketSpikeEvent } from "@/lib/strategy-notification-events";
 import { useBackgroundMonitor } from "./use-background-monitor";
 import { defaultContinuationRule, MIN_INITIAL_NOTIONAL, type BackgroundRule } from "@/lib/background-monitor-types";
 import { tradingModeLabels } from "@/lib/trading-types";
@@ -31,19 +29,10 @@ const STREAM = "wss://fstream.binance.com/market/ws/!miniTicker@arr";
 const STORAGE_KEY = "ccxt-market-alert-threshold";
 const WINDOW_STORAGE_KEY = "ccxt-market-alert-seconds";
 const ENABLED_STORAGE_KEY = "ccxt-market-alert-enabled";
-const DINGTALK_NOTIFICATION_STORAGE_KEY = "ccxt-market-alert-dingtalk-notifications";
 const DIRECTION_STORAGE_KEY = "ccxt-market-alert-directions";
-const TURNOVER_STORAGE_KEY = "ccxt-market-alert-turnover-multiple";
 const OBSERVATION_STORAGE_KEY = "ccxt-market-alert-observation";
-const QUEUE_LIMIT = 100;
-const TURNOVER_CONCURRENCY = 2;
 const formatPercent = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4, signDisplay: "exceptZero" });
 
-type TurnoverJob = {
-  record: SpikeRecord & { requiredMultiple: number };
-  state: LeveledPriceState;
-  pending: PendingPriceAlert;
-};
 type Tick = { e: string; s: string; E: number; c: string; st?: number };
 
 function levelRecord(symbol: string, move: PriceAlertLevel, seconds: number) {
@@ -70,12 +59,9 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const [secondsInput, setSecondsInput] = useState(String(DEFAULT_ALERT_SECONDS));
   const [upThreshold, setUpThreshold] = useState(DEFAULT_ALERT_PERCENT);
   const [seconds, setSeconds] = useState(DEFAULT_ALERT_SECONDS);
-  const [turnoverInput, setTurnoverInput] = useState(String(DEFAULT_TURNOVER_MULTIPLE));
-  const [turnoverMultiple, setTurnoverMultiple] = useState(DEFAULT_TURNOVER_MULTIPLE);
   const [observation, setObservation] = useState(DEFAULT_ALERT_OBSERVATION);
   const [observationInput, setObservationInput] = useState(() => observationInputs(DEFAULT_ALERT_OBSERVATION));
   const [lookbackInput, setLookbackInput] = useState(String(defaultContinuationRule.lookbackHours));
-  const [baselineInput, setBaselineInput] = useState(String(defaultContinuationRule.maxRangePercent));
   const [initialNotionalInput, setInitialNotionalInput] = useState(String(defaultContinuationRule.initialNotional));
   const [maxRoundNotionalInput, setMaxRoundNotionalInput] = useState(String(defaultContinuationRule.maxRoundNotional));
   const [invalid, setInvalid] = useState<"up" | "seconds" | null>(null);
@@ -88,34 +74,30 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const canEdit = background.mode !== "loading" && !background.saving && !background.deleting;
   const serverRule = background.data?.configured ? background.data.rule : null;
   const strategyNotifications = useStrategyNotifications();
-  const { config: dingTalkConfig, configMessage: dingTalkConfigMessage, notifyStrategy } = strategyNotifications;
+  const { config: dingTalkConfig, configMessage: dingTalkConfigMessage } = strategyNotifications;
   const [observedSymbols, setObservedSymbols] = useState<ReadonlySet<string>>(() => new Set());
   const [online, setOnline] = useState(false);
-  const [dingTalkEnabled, setDingTalkEnabled] = useState(false);
-  const notifyDingTalk = useRef(false);
-  const activeRule = useRef<Pick<BackgroundRule, "up" | "seconds" | "turnoverMultiple" | "observation">>({
-    up: DEFAULT_ALERT_PERCENT, seconds: DEFAULT_ALERT_SECONDS, turnoverMultiple: DEFAULT_TURNOVER_MULTIPLE,
+  const activeRule = useRef<Pick<BackgroundRule, "up" | "seconds" | "observation">>({
+    up: DEFAULT_ALERT_PERCENT, seconds: DEFAULT_ALERT_SECONDS,
     observation: DEFAULT_ALERT_OBSERVATION,
   });
-  const symbols = useMemo(() => background.mode === "browser" && enabled && contracts ? new Set(contracts.map(({ id }) => id)) : null,
+  const symbols = useMemo(() => background.mode === "browser" && enabled && contracts ? getSpikeSymbols(contracts) : null,
     [background.mode, enabled, contracts]);
   const activeSymbols = useRef(symbols);
   const hasSymbols = !!symbols?.size;
   const observedCoins = contracts ? getContractCoins(contracts, observedSymbols).size : 0;
   const strategyEnabled = server ? background.data?.rule.enabled === true : background.mode === "browser" && enabled;
-  const strategyNotify = server && serverRule ? serverRule.notify : dingTalkEnabled;
+  const strategyNotify = serverRule?.notify ?? false;
   const displayedUp = serverRule?.up ?? upThreshold;
   const displayedSeconds = serverRule?.seconds ?? seconds;
-  const displayedMultiple = serverRule?.turnoverMultiple ?? turnoverMultiple;
   const displayedObservation = serverRule ? serverRule.observation ?? DEFAULT_ALERT_OBSERVATION : observation;
   const storedContinuation = serverRule?.continuation ?? defaultContinuationRule;
   const continuation = {
     ...storedContinuation,
-    maxRangePercent: storedContinuation.maxRangePercent ?? defaultContinuationRule.maxRangePercent,
     stopLossPercent: storedContinuation.stopLossPercent ?? defaultContinuationRule.stopLossPercent,
     takeProfitPercent: storedContinuation.takeProfitPercent ?? defaultContinuationRule.takeProfitPercent,
     initialNotional: storedContinuation.initialNotional ?? defaultContinuationRule.initialNotional,
-    maxRoundNotional: storedContinuation.maxRoundNotional ?? defaultContinuationRule.maxRoundNotional,
+    maxRoundNotional: storedContinuation.maxRoundNotional ?? storedContinuation.initialNotional ?? defaultContinuationRule.maxRoundNotional,
   };
   const tradingMode = trading.data?.mode ?? "off";
   const serverSpikes = background.data?.spikes;
@@ -124,15 +106,13 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
 
   const storedUp = serverRule?.up;
   const storedSeconds = serverRule?.seconds;
-  const storedMultiple = serverRule?.turnoverMultiple;
   const storedMinutes = serverRule?.observation?.minutes;
   const storedObservationUp = serverRule?.observation?.upPercent;
   useEffect(() => {
-    if (storedUp === undefined || storedSeconds === undefined || storedMultiple === undefined) return;
+    if (storedUp === undefined || storedSeconds === undefined) return;
     setUpInput(String(storedUp));
     setSecondsInput(String(storedSeconds));
-    setTurnoverInput(String(storedMultiple));
-  }, [storedUp, storedSeconds, storedMultiple]);
+  }, [storedUp, storedSeconds]);
 
   useEffect(() => {
     if (storedMinutes === undefined && storedObservationUp === undefined) return;
@@ -141,13 +121,15 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
 
   useEffect(() => {
     setLookbackInput(String(continuation.lookbackHours));
-    setBaselineInput(String(continuation.maxRangePercent));
-  }, [continuation.lookbackHours, continuation.maxRangePercent]);
+  }, [continuation.lookbackHours]);
 
   useEffect(() => {
     setInitialNotionalInput(String(continuation.initialNotional));
+  }, [continuation.initialNotional]);
+
+  useEffect(() => {
     setMaxRoundNotionalInput(String(continuation.maxRoundNotional));
-  }, [continuation.initialNotional, continuation.maxRoundNotional]);
+  }, [continuation.maxRoundNotional]);
 
   useLayoutEffect(() => {
     activeSymbols.current = symbols;
@@ -175,10 +157,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         setSeconds(savedSeconds);
         setSecondsInput(String(savedSeconds));
       }
-      const savedMultiple = parseTurnoverMultiple(localStorage.getItem(TURNOVER_STORAGE_KEY));
-      activeRule.current.turnoverMultiple = savedMultiple;
-      setTurnoverMultiple(savedMultiple);
-      setTurnoverInput(String(savedMultiple));
       setEnabled(localStorage.getItem(ENABLED_STORAGE_KEY) === "true");
       const savedObservation = JSON.parse(localStorage.getItem(OBSERVATION_STORAGE_KEY) ?? "null");
       const observation = parseAlertObservation(savedObservation?.minutes, savedObservation?.upPercent);
@@ -188,18 +166,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     } catch {
       // Monitoring remains available without browser storage.
     }
-    function restoreDingTalkPreference() {
-      try {
-        notifyDingTalk.current = localStorage.getItem(DINGTALK_NOTIFICATION_STORAGE_KEY) === "true";
-        setDingTalkEnabled(notifyDingTalk.current);
-      } catch { /* Keep the session setting. */ }
-    }
-    function syncDingTalkPreference(event: StorageEvent) {
-      if (event.key === DINGTALK_NOTIFICATION_STORAGE_KEY || event.key === null) restoreDingTalkPreference();
-    }
-    restoreDingTalkPreference();
-    window.addEventListener("storage", syncDingTalkPreference);
-    return () => window.removeEventListener("storage", syncDingTalkPreference);
   }, []);
 
   useEffect(() => {
@@ -208,7 +174,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
 
   useEffect(() => {
     if (!hasSymbols) return;
-    const lifecycle = new AbortController();
     let sampledSymbols = activeSymbols.current;
     const samples = new Map<string, LeveledPriceState>();
     const latestPrices = new Map<string, { price: number; eventTime: number }>();
@@ -217,94 +182,25 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     let reconnectTimer: ReturnType<typeof setTimeout>;
     let socket: WebSocket | undefined;
     let lastFrame = 0;
-    const pendingTurnover: TurnoverJob[] = [];
-    let turnoverScope = new AbortController();
-    let checkingTurnover = 0;
-    async function fetchTurnover(record: SpikeRecord, signal: AbortSignal): Promise<AlertTurnover> {
-      const params = new URLSearchParams({
-        symbol: record.symbol, seconds: String(record.seconds), time: String(record.time), view: "turnover",
-      });
-      const response = await fetch(apiUrl(`/api/markets/alert-context?${params}`), { signal });
-      if (!response.ok) throw new Error("Alert data unavailable.");
-      return response.json();
-    }
-
     function addSpikeRecords(batch: SpikeRecord[]) {
       setSpikes((current) => retainSpikeRecords([...batch, ...current]));
-    }
-
-    function confirmAlert(record: SpikeRecord & { volume: AlertVolume }) {
-      if (!activeSymbols.current?.has(record.symbol)) return;
-      const event = createMarketSpikeEvent(record, record.volume);
-      if (notifyDingTalk.current) notifyStrategy(event);
     }
 
     function resetPriceMonitoring(keepSeries = false) {
       for (const [symbol, state] of samples) {
         if (!keepSeries || !state.series) samples.delete(symbol);
       }
-      pendingTurnover.length = 0;
-      turnoverScope.abort();
-      turnoverScope = new AbortController();
-      setSpikes((current) => current.map((row) => row.status === "pending" ? { ...row, status: "interrupted" } : row));
     }
 
     function syncRule() {
       const rule = activeRule.current;
       if (sampledRule.seconds !== rule.seconds || sampledRule.up !== rule.up ||
-          sampledRule.turnoverMultiple !== rule.turnoverMultiple || sampledRule.observation.minutes !== rule.observation.minutes ||
+          sampledRule.observation.minutes !== rule.observation.minutes ||
           sampledRule.observation.upPercent !== rule.observation.upPercent) {
         resetPriceMonitoring();
       }
       sampledRule = rule;
       return rule;
-    }
-
-    async function checkTurnover({ record, state, pending }: TurnoverJob) {
-      const isCurrent = () => activeSymbols.current?.has(record.symbol) &&
-        samples.get(record.symbol) === state && state.pending === pending;
-      const interrupt = () => setSpikes((current) => current.map((row) => row === record ? { ...row, status: "interrupted" } : row));
-      if (!isCurrent()) {
-        interrupt();
-        return;
-      }
-      const signal = turnoverScope.signal;
-      const deadline = record.time + ALERT_DEADLINE_MS;
-      const remaining = deadline - Date.now();
-      const timeout = AbortSignal.timeout(Math.max(0, remaining));
-      const data = remaining > 0
-        ? await fetchTurnover(record, AbortSignal.any([signal, timeout])).catch(() => null)
-        : null;
-      if (lifecycle.signal.aborted || signal.aborted) return;
-      syncRule();
-      if (signal.aborted) return;
-      if (!isCurrent()) {
-        interrupt();
-        return;
-      }
-      const multiple = data ? getTurnoverMultiple(data) : null;
-      const volume = data ? { ...data, multiple } : undefined;
-      const expired = timeout.aborted || Date.now() >= deadline;
-      const confirmedVolume = !expired && volume && multiple !== null && multiple >= record.requiredMultiple ? volume : null;
-      const result: SpikeRecord = {
-        ...record,
-        status: expired ? "timed-out" : confirmedVolume ? "alerted" : multiple === null ? "unavailable" : "below-threshold",
-        volume,
-      };
-      setSpikes((current) => current.map((row) => row === record ? result : row));
-      settlePriceAlert(state, pending, confirmedVolume ? { volume: confirmedVolume, confirmedAt: Date.now() } : null);
-      if (confirmedVolume) confirmAlert({ ...result, volume: confirmedVolume });
-    }
-
-    function processTurnoverQueue() {
-      while (!lifecycle.signal.aborted && checkingTurnover < TURNOVER_CONCURRENCY && pendingTurnover.length) {
-        const job = pendingTurnover.shift()!;
-        checkingTurnover++;
-        void checkTurnover(job).finally(() => {
-          checkingTurnover--;
-          processTurnoverQueue();
-        });
-      }
     }
 
     function syncSymbols() {
@@ -335,28 +231,10 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         samples.set(symbol, state);
         const result = recordPriceLevel(state, { time, price, sampledAt }, rule.up, seconds, rule.observation);
         if (!result) continue;
-        const details = levelRecord(symbol, result.move, seconds);
-        if (result.needsTurnover) {
-          const record = { ...details, requiredMultiple: rule.turnoverMultiple, status: "pending" as const };
-          batch.push(record);
-          pendingTurnover.push({ record, state, pending: result.pending });
-        } else {
-          const record = { ...details, requiredMultiple: null, status: "alerted" as const, volume: result.volume };
-          batch.push(record);
-          confirmAlert(record);
-        }
+        batch.push({ ...levelRecord(symbol, result, seconds), status: "alerted" });
       }
       if (!batch.length) return;
       addSpikeRecords(batch);
-      if (pendingTurnover.length > QUEUE_LIMIT) {
-        const dropped = new Set<SpikeRecord>();
-        for (const job of pendingTurnover.splice(0, pendingTurnover.length - QUEUE_LIMIT)) {
-          settlePriceAlert(job.state, job.pending, null);
-          dropped.add(job.record);
-        }
-        setSpikes((current) => current.map((row) => dropped.has(row) ? { ...row, status: "skipped" } : row));
-      }
-      processTurnoverQueue();
     }
 
     function connect() {
@@ -408,8 +286,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       if (Date.now() - lastFrame > 15000) socket?.close();
     }, 5000);
     return () => {
-      lifecycle.abort();
-      turnoverScope.abort();
       clearTimeout(samplingTimer);
       clearInterval(watchdog);
       clearTimeout(reconnectTimer);
@@ -421,7 +297,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       setObservedSymbols(new Set());
       setSpikes((current) => current.map((row) => row.status === "pending" ? { ...row, status: "interrupted" } : row));
     };
-  }, [hasSymbols, notifyStrategy]);
+  }, [hasSymbols]);
 
   async function deleteAlertRecords(records: readonly SpikeIdentity[]) {
     if (server) await background.deleteSpikes(records);
@@ -437,13 +313,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       document.getElementById("dingtalk-heading")?.focus();
       return;
     }
-    if (server) {
-      saveServerRule({ notify: next });
-      return;
-    }
-    notifyDingTalk.current = next;
-    setDingTalkEnabled(next);
-    try { localStorage.setItem(DINGTALK_NOTIFICATION_STORAGE_KEY, String(next)); } catch { /* Keep the session setting. */ }
+    saveServerRule({ notify: next });
   }
 
   function toggleMonitoring(next: boolean) {
@@ -481,8 +351,8 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     event.preventDefault();
     saveServerRule({ continuation: {
       ...continuation, lookbackHours: Number(lookbackInput),
-      maxRangePercent: Number(baselineInput),
-      initialNotional: Number(initialNotionalInput), maxRoundNotional: Number(maxRoundNotionalInput),
+      initialNotional: Number(initialNotionalInput),
+      maxRoundNotional: Number(maxRoundNotionalInput),
     } });
   }
 
@@ -500,12 +370,6 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     return threshold;
   }
 
-  function normalizeTurnoverInput() {
-    const multiple = parseTurnoverMultiple(turnoverInput);
-    setTurnoverInput(String(multiple));
-    return multiple;
-  }
-
   function normalizeObservationInputs() {
     const rule = parseAlertObservation(observationInput.minutes, observationInput.upPercent);
     setObservationInput(observationInputs(rule));
@@ -516,11 +380,10 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     event.preventDefault();
     const up = normalizeThreshold();
     const nextSeconds = parseAlertSeconds(secondsInput);
-    const nextMultiple = normalizeTurnoverInput();
     const nextObservation = normalizeObservationInputs();
     setInvalid(nextSeconds === null ? "seconds" : up === null ? "up" : null);
     if (up === null || nextSeconds === null) return;
-    const next = { up, seconds: nextSeconds, turnoverMultiple: nextMultiple, observation: nextObservation };
+    const next = { up, seconds: nextSeconds, observation: nextObservation };
     if (server) {
       saveServerRule(next);
       return;
@@ -528,12 +391,10 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     activeRule.current = next;
     setUpThreshold(up);
     setSeconds(nextSeconds);
-    setTurnoverMultiple(nextMultiple);
     setObservation(nextObservation);
     try {
       localStorage.setItem(DIRECTION_STORAGE_KEY, JSON.stringify({ up }));
       localStorage.setItem(WINDOW_STORAGE_KEY, String(nextSeconds));
-      localStorage.setItem(TURNOVER_STORAGE_KEY, String(nextMultiple));
       localStorage.setItem(OBSERVATION_STORAGE_KEY, JSON.stringify(nextObservation));
     } catch {
       // The current session still uses the new threshold.
@@ -581,41 +442,36 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <input id="alert-observation-up" inputMode="decimal" value={observationInput.upPercent}
               onChange={(event) => setObservationInput({ ...observationInput, upPercent: event.target.value })}
               onBlur={normalizeObservationInputs} aria-describedby="alert-observation-help" />
-            <label htmlFor="alert-turnover-multiple">告警成交额倍数（{MIN_TURNOVER_MULTIPLE}–{MAX_TURNOVER_MULTIPLE} 倍）</label>
-            <input id="alert-turnover-multiple" inputMode="decimal" value={turnoverInput} onChange={(event) => setTurnoverInput(event.target.value)}
-              onBlur={normalizeTurnoverInput}
-              aria-describedby="alert-turnover-help alert-turnover-baseline" />
             <button type="submit" disabled={!canEdit}>保存设置</button>
-            <button type="button" disabled={!canEdit || (!strategyNotify && dingTalkConfig === "checking")}
+            {server && <button type="button" disabled={!canEdit || (!strategyNotify && dingTalkConfig === "checking")}
               aria-describedby="market-spike-dingtalk-status" onClick={toggleDingTalkNotifications}>
               {strategyNotify ? "停止钉钉通知" : "开启钉钉通知"}
-            </button>
+            </button>}
           </form>
-          <p id="market-spike-dingtalk-status" role="status">
+          {server && <p id="market-spike-dingtalk-status" role="status">
             异动上涨监控策略的钉钉通知{strategyNotify ? "已开启" : "已关闭"}。
-            {dingTalkConfig === "ready" ? (strategyNotify ? "确认的告警将推送到钉钉群机器人。" : "")
+            {dingTalkConfig === "ready" ? (strategyNotify ? "自动开仓成交和仓位全部平仓后会推送，平仓通知包含盈亏状态。" : "")
               : dingTalkConfig === "checking" ? dingTalkConfigMessage
                 : `${dingTalkConfigMessage}。请到「钉钉推送」查看。`}
-          </p>
+          </p>}
           {invalid === "seconds" && <p role="alert">请输入 {MIN_ALERT_SECONDS} 至 {MAX_ALERT_SECONDS} 之间的整数秒数。</p>}
           {invalid === "up" && <p role="alert">请输入有效的上涨幅度。</p>}
           <div className={styles.monitorHelp}>
-            <p><strong>首次触发窗口</strong> <span id="alert-window-help">填 30 就看最近 30 秒内的涨幅，并统计这 30 秒的成交额。</span></p>
+            <p><strong>首次触发窗口</strong> <span id="alert-window-help">填 30 就按最近 30 秒内的最低价计算涨幅。</span></p>
             <p><strong>升级观察</strong> <span id="alert-observation-help">从首次告警确认时开始计时，涨幅达到下一级时升级并重新计时。到期或价格回落到原始参考价及以下时结束本轮。</span></p>
-            <p><strong>上涨幅度</strong> <span id="alert-up-help">填 5，价格较窗口内最低价上涨 5% 时触发成交额核验。</span></p>
-            <p><strong>告警成交额倍数：</strong><span id="alert-turnover-help">填 3，每轮首次告警要求窗口成交额达到基准的 3 倍。比如监控窗口是 10:00:00 到 10:00:30，取 09:00 到 10:00 的 60 根完整 1 分钟 K 线的成交额中位数，再除以 2，得到 30 秒的基准成交额。</span></p>
+            <p><strong>上涨幅度</strong> <span id="alert-up-help">填 5，价格较窗口内最低价上涨 5% 时立即确认告警。</span></p>
           </div>
           {coinCount !== null && <p>可交易币种共 {coinCount} 个</p>}
           <p role="status">
             当前设置 {displayedSeconds} 秒 / 上涨 {formatPercent.format(displayedUp)}% / 观察 {displayedObservation.minutes} 分钟
             {" / 观察期上涨幅度 "}{formatPercent.format(displayedObservation.upPercent)}%
-            {" / "}成交额 ≥ {displayedMultiple} 倍 · {monitoringStatus}
+            {" · "}{monitoringStatus}
           </p>
           {directoryError && <p role="status">合约列表同步失败，正在重试。</p>}
           <div className={styles.monitorHelp}>
-            <p><strong>告警升级：</strong> 例如原始参考价为 100，首次涨到 105 且成交额达标，确认 1 级告警。观察期涨幅为 3% 时，之后达到 106.09、109.2727 时依次升级告警。告警升级后，观察期时间重新计算。</p>
+            <p><strong>告警升级：</strong> 例如原始参考价为 100，首次涨到 105，确认 1 级告警。观察期涨幅为 3% 时，之后达到 106.09、109.2727 时依次升级告警。告警升级后，观察期时间重新计算。</p>
           </div>
-          <p>监控币种深度调研名单里的全部币安 USDT 本位永续合约。{server
+          <p>监控币种深度调研名单里的币安 USDT 本位永续合约，排除 BTCUSDT 和 ETHUSDT。{server
             ? "启用状态保存在本地后台，关闭网页后继续监控。要停止监控，可重新打开本页关闭策略。"
             : background.mode === "browser" ? "请保持行情页打开。" : ""}</p>
         </section>
@@ -634,32 +490,21 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <input id="spike-initial-notional" type="number" min={MIN_INITIAL_NOTIONAL} step="any" required value={initialNotionalInput}
               onChange={(event) => setInitialNotionalInput(event.target.value)} aria-describedby="spike-order-budget-help" />
             <label htmlFor="spike-max-round-notional">最高投入金额（USDT）</label>
-            <input id="spike-max-round-notional" type="number" min={Math.max(MIN_INITIAL_NOTIONAL, Number(initialNotionalInput))}
-              step="any" required value={maxRoundNotionalInput}
-              onChange={(event) => setMaxRoundNotionalInput(event.target.value)} aria-describedby="spike-order-budget-help" />
-            <label htmlFor="spike-lookback-hours">异动前回看窗口（小时）</label>
+            <input id="spike-max-round-notional" type="number" min={Math.max(MIN_INITIAL_NOTIONAL, Number(initialNotionalInput) || 0)}
+              step="any" required value={maxRoundNotionalInput} onChange={(event) => setMaxRoundNotionalInput(event.target.value)}
+              aria-describedby="spike-order-budget-help" />
+            <label htmlFor="spike-lookback-hours">异动前 n 根小时线</label>
             <input id="spike-lookback-hours" type="number" min={1} max={4_294_967_295} step={1} required value={lookbackInput}
               onChange={(event) => setLookbackInput(event.target.value)} />
-            <label htmlFor="spike-range-baseline">振幅基准（%）</label>
-            <input id="spike-range-baseline" type="number" min={0} max={50} step="any" required value={baselineInput}
-              onChange={(event) => setBaselineInput(event.target.value)} />
             <button type="submit" disabled={!canEdit}>保存自动下单设置</button>
           </form>}
           {server && !trading.data?.enabled && <p>连接「账号设置」中的币安模拟盘或实盘后可启用自动下单。</p>}
           {background.mode === "browser" && <p>自动下单由本地后台监控执行。</p>}
           <div className={styles.monitorHelp}>
-            <p><strong>告警后走势评估（35 分）</strong> 门槛价为本条告警的实际触发价。观察触发后 5 秒，结合最低成交价和最后一笔成交价判断。</p>
-            <p>突破后站稳得 35 分，回吐后收复得 30 分；最后一笔保留至少四分之三突破幅度得 20 分，至少一半得 15 分，不到一半但仍在参考价突破侧得 5 分。回到或越过参考价得 0 分并跳过下单。</p>
-            <p><strong>异动前行情状态（35 分）</strong> 回看首报异动窗口之前 {continuation.lookbackHours} 小时的完整 1 分钟 K 线，振幅基准为 {continuation.maxRangePercent}%。横盘与上升趋势取较高分，同分取横盘。升级沿用首报结果，订单备注显示所选类型。</p>
-            <p><strong>异动前横盘</strong> 以（最高价 − 最低价）÷ 最低价计算振幅。振幅不超过基准的 1、1.1、1.2、1.35、1.6、2、3 倍时，依次可得 35、30、25、20、15、10、5 分，取满足条件的最高档。</p>
-            <p><strong>异动前上升趋势</strong> 以首根开盘价为基准计算末根收盘涨幅和最高涨幅。收盘涨幅须为非负数，且不超过振幅基准的 0.25、0.35、0.5、0.7、1、1.4、2 倍。各档最高涨幅同时不得超过收盘涨幅的 1.005、1.01、1.01、1.015、1.035、1.06、1.1 倍。两项同时满足时，依次可得 35、30、25、20、15、10、5 分，取最高档。</p>
-            <p><strong>同向主动成交 + 订单簿深度（30 分）</strong> 首次告警统计“参考价最后一次出现”到“告警触发”之间的成交。后续升级统计“上一次告警”到“本次告警”之间的成交。上涨取主动买入占比，下跌取主动卖出占比。占比达到 51%、55%、60%、65%、70%、75% 分别得 5、10、15、20、25、30 分，低于 51% 得 0 分。</p>
-            <p>告警确认时请求买卖两侧各最多 1000 档深度快照，按 USDT 挂单金额计算同向占比，上涨取买盘，下跌取卖盘。达到 60%、65%、70%、75%、80% 分别补充 5、10、15、20、25 分，低于 60% 或快照不可用时得 0 分。两项相加封顶 30 分。</p>
-            <p><strong>告警成交额额外加分（最多 20 分）</strong> 首报成交额倍数严格超过 100、200、400、700、1000 倍分别加 3、5、10、15、20 分。升级区间成交额除以上一次告警成交额，严格超过 5、10、20、50、100 倍分别加 3、5、10、15、20 分。</p>
-            <p>基础满分 100 分，含成交额奖励最高 120 分。首报总分达到 75 分且开启自动下单时，可按评分金额以 1 倍杠杆市价做多。告警确认和开仓提交均须在价格触发后 {ALERT_DEADLINE_MS / 1000} 秒内完成。</p>
-            <p id="spike-order-budget-help">首投最低 5 USDT，最高投入金额须不低于首投金额。75 分按首投金额计算，每多 1 分增加首投金额的 2%，最高为本轮最高投入金额。订单数量按标记价估算，还受单笔风控上限约束。预算内达不到交易所最小下单要求时跳过。</p>
-            <p>同轮实盘或模拟盘仓位只在升级至 2–4 级时按评分补仓。横盘要求异动前行情至少 20 分、走势至少 15 分；上升趋势两项各至少 20 分。首仓和补仓共享本轮最高投入金额。</p>
-            <p>每批成交按告警后 5 秒最低价的 98% 挂标记价止损。数量可拆分时，将 30% 挂在下一级告警价止盈。升级后，取得本级 5 秒最低价即尝试将低级别旧仓的止损抬到本级初始止损价。首仓开仓满 5 分钟后撤单并市价平仓。</p>
+            <p><strong>异动前长线走势（100 分）</strong> 只在首次告警时计算。取首报所在小时之前的 {continuation.lookbackHours} 根完整小时线，用（最高价 − 最低价）÷ 最低价计算横盘振幅。升级沿用首报得分。</p>
+            <p><strong>异动前横盘</strong> 振幅不超过首报设定上涨幅度（当前 {displayedUp}%）时得 100 分。超出部分每达到上涨幅度的 5% 扣 1 分，扣分向上取整，最低得 0 分。</p>
+            <p id="spike-order-budget-help">首报按首投金额提交 IOC 限价买单，限价为触发价的 101%。首单成交且评分至少 60 分时，1–4 级可补仓一次，受本轮最高投入金额约束。补仓 IOC 限价为当时标记价的 101%。</p>
+            <p>每笔成交先设止损，可拆分时按该笔成交量的 30% 挂止盈。首单止损设在原始参考价，之后每 30 秒按成交走势判断是否上移。</p>
           </div>
         </section>
         <AlertRecords records={history} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />

@@ -1,6 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 
+if not defined PLAYGROUND_SPIKE_LOG set "PLAYGROUND_SPIKE_LOG=%CD%\market-spike.log"
 pushd "%~dp0docs\playground" || goto :missing_project
 
 set "PLAYGROUND_PORT=3000"

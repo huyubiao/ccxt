@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS trade (
 );
 CREATE INDEX IF NOT EXISTS trade_status ON trade (status);
 CREATE INDEX IF NOT EXISTS trade_time ON trade (openedAt);
+CREATE TABLE IF NOT EXISTS trade_notification (
+    id TEXT PRIMARY KEY, event TEXT NOT NULL, delivery TEXT NOT NULL, nextAttempt INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, lastAttempt INTEGER
+);
+CREATE INDEX IF NOT EXISTS trade_notification_queue ON trade_notification (delivery, nextAttempt);
 CREATE TABLE IF NOT EXISTS trade_operation (
     tradeId TEXT PRIMARY KEY, owner TEXT NOT NULL, expiresAt INTEGER NOT NULL
 );

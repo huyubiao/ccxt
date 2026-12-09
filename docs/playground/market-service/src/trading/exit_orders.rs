@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{
     binance_execution, closing_order, confirmed_execution, mark_price, now_ms, number, order_id,
     order_record, position_rows, position_value, readable, Side, Trade, TradeOrder, TradeResult,
-    Trader,
+    Trader, TradingClient,
 };
 
 pub(super) const LIMIT_EXIT: &str = "limit-exit";
@@ -85,7 +85,7 @@ impl Trader {
             if remaining * trade.side.sign() <= 0.0 {
                 return Err("币安当前没有这笔交易方向的持仓。".into());
             }
-            if now_ms() >= trade.deadline {
+            if trade.hold_expired(now_ms()) {
                 return Err("持仓已到期，正在等待后台平仓。".into());
             }
             let recorded_exits: f64 = trade
@@ -99,7 +99,7 @@ impl Trader {
             if remaining.abs() > managed + trade.amount * 1e-8 {
                 return Err("币安同向持仓超过这笔策略交易的剩余数量，请核对持仓后再操作。".into());
             }
-            call_typed(core.load_markets(&[ExchangeValue::Bool(false)]))
+            call_typed(core.core.load_markets(&[ExchangeValue::Bool(false)]))
                 .await
                 .map_err(|error| format!("加载交易所市场失败：{}", readable(&error)))?;
             let mark = position_value(&rows, &trade.symbol, position_side, "markPrice");
@@ -112,7 +112,7 @@ impl Trader {
                 position_value(&rows, &trade.symbol, position_side, "liquidationPrice");
             match request.action {
                 PositionAction::LimitClose { price } => {
-                    let normalized = normalized_price(&core, &trade.unified_symbol, price)?;
+                    let normalized = normalized_price(&core.core, &trade.unified_symbol, price)?;
                     if normalized != price {
                         return Err(format!(
                             "限价不符合币安价格步长，可使用 {normalized} USDT。"
@@ -165,7 +165,7 @@ impl Trader {
                     ];
                     for (kind, price) in &mut prices {
                         if let Some(price) = price {
-                            *price = normalized_price(&core, &trade.unified_symbol, *price)?;
+                            *price = normalized_price(&core.core, &trade.unified_symbol, *price)?;
                             validate_trigger(trade.side, kind, *price, mark, liquidation)?;
                         }
                     }
@@ -192,36 +192,22 @@ impl Trader {
 
     pub(super) async fn setup_automatic_exits(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
     ) -> TradeResult<()> {
         if trade.last_spike_level.is_some() {
-            if let Err(error) = self.sync_spike_exits(core, trade, trade.latest_spike_protection, None).await {
-                if trade.spike_stops_cover_remaining() {
-                    trade.error = Some(format!("分批挂单等待核对：{error}"));
-                    return self.save(trade);
-                }
-                if trade.exit_reason.is_none() {
-                    trade.exit_reason = Some("分批止损无法确认，市价平仓".into());
-                }
-                let reason = trade.exit_reason.clone().unwrap_or_default();
-                self.close_locked(core, trade, &reason).await;
-                trade.error = Some(format!("分批保护单设置失败：{error}"));
-                self.save(trade)?;
-                return Err(error);
-            }
-            return Ok(());
+            return self.setup_spike_exits(core, trade, None).await;
         }
         let Some(percent) = trade.pending_limit_exit_percent else {
             return Ok(());
         };
-        if now_ms() >= trade.deadline {
-            self.close_locked(core, trade, "持仓到期，市价平仓").await;
+        if trade.hold_expired(now_ms()) {
+            self.close_locked(core, trade, super::HOLD_EXPIRED_REASON).await;
             return Ok(());
         }
 
         let protection = async {
-            let prices = automatic_exit_prices(core, trade, percent)?;
+            let prices = automatic_exit_prices(&core.core, trade, percent)?;
             let amount = trade.amount;
             for (kind, price) in [(STOP_LOSS, prices.stop), (TAKE_PROFIT, prices.take_profit)] {
                 if !trade
@@ -274,9 +260,33 @@ impl Trader {
         }
     }
 
+    pub(super) async fn setup_spike_exits(
+        &self, core: &mut TradingClient, trade: &mut Trade, entry_index: Option<usize>,
+    ) -> TradeResult<()> {
+        if let Err(error) = self.sync_spike_exits(core, trade, entry_index).await {
+            let covered = match entry_index {
+                Some(index) => trade.spike_stop_covers_batch(index),
+                None => trade.spike_stops_cover_remaining(),
+            };
+            if covered {
+                trade.error = Some(format!("分批挂单等待核对：{error}"));
+                return self.save(trade);
+            }
+            if trade.exit_reason.is_none() {
+                trade.exit_reason = Some("分批止损无法确认，市价平仓".into());
+            }
+            let reason = trade.exit_reason.clone().unwrap_or_default();
+            self.close_locked(core, trade, &reason).await;
+            trade.error = Some(format!("分批保护单设置失败：{error}"));
+            self.save(trade)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn ensure_automatic_limit(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         price: f64,
     ) -> TradeResult<bool> {
@@ -285,7 +295,7 @@ impl Trader {
             LimitSetup::Wait => return Ok(false),
             LimitSetup::Submit => {}
         }
-        if now_ms() >= trade.deadline {
+        if trade.hold_expired(now_ms()) {
             return Ok(false);
         }
         let position = super::trade_position(core, trade).await?;
@@ -298,7 +308,7 @@ impl Trader {
 
     async fn place_limit_exit(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         position: f64,
         price: f64,
@@ -311,13 +321,13 @@ impl Trader {
 
     pub(super) async fn replace_protection(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         kind: &str,
         price: f64,
         amount: f64,
     ) -> TradeResult<()> {
-        let price = normalized_price(core, &trade.unified_symbol, price)?;
+        let price = normalized_price(&core.core, &trade.unified_symbol, price)?;
         let mut previous: Vec<_> = trade
             .orders
             .iter()
@@ -362,7 +372,7 @@ impl Trader {
 
     pub(super) async fn submit_exit(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         kind: &str,
         side: &str,
@@ -392,21 +402,17 @@ impl Trader {
         let index = trade.orders.len();
         trade.orders.push(order);
         self.save(trade)?;
-        let result = call_typed(core.create_order(
-            ExchangeValue::from(trade.unified_symbol.as_str()),
-            ExchangeValue::from(if limit { "limit" } else { "market" }),
-            ExchangeValue::from(side),
-            ExchangeValue::Float(amount),
-            &[
-                if limit {
-                    ExchangeValue::Float(price)
-                } else {
-                    ExchangeValue::Null
-                },
-                ExchangeValue::from_json(&params),
-            ],
-        ))
-        .await;
+        let order = (trade.unified_symbol.as_str(), if limit { "limit" } else { "market" }, side, amount);
+        let args = [
+            if limit { ExchangeValue::Float(price) } else { ExchangeValue::Null },
+            ExchangeValue::from_json(&params),
+        ];
+        let result = core.signed(&(order, args), |core, ((symbol, order_type, side, amount), args)| {
+            Box::pin(core.create_order(
+                ExchangeValue::from(*symbol), ExchangeValue::from(*order_type),
+                ExchangeValue::from(*side), ExchangeValue::Float(*amount), args,
+            ))
+        }).await;
         match result {
             Ok(response) => {
                 let response = response.to_json();
@@ -451,7 +457,7 @@ impl Trader {
 
     pub(super) async fn refresh_pending_exits(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
     ) {
         for index in 0..trade.orders.len() {
@@ -470,7 +476,7 @@ impl Trader {
 
     pub(super) async fn cancel_exits(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         filter: Option<&str>,
     ) -> TradeResult<()> {
@@ -487,7 +493,7 @@ impl Trader {
 
     pub(super) async fn sync_exit(
         &self,
-        core: &mut BinanceusdmCore,
+        core: &mut TradingClient,
         trade: &mut Trade,
         index: usize,
         cancel: bool,
@@ -766,19 +772,19 @@ fn exit_query(order: &TradeOrder, symbol: &str) -> Option<Value> {
 }
 
 async fn exit_request(
-    core: &mut BinanceusdmCore,
+    core: &mut TradingClient,
     args: &[ExchangeValue],
     limit: bool,
     cancel: bool,
 ) -> Result<Value, ExchangeError> {
-    call_typed(async {
+    core.signed(&(args, limit, cancel), |core, (args, limit, cancel)| Box::pin(async move {
         match (limit, cancel) {
             (true, true) => core.fapi_private_delete_order(args).await,
             (true, false) => core.fapi_private_get_order(args).await,
             (false, true) => core.fapi_private_delete_algo_order(args).await,
             (false, false) => core.fapi_private_get_algo_order(args).await,
         }
-    })
+    }))
     .await
     .map(|value| value.to_json())
 }

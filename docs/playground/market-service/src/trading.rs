@@ -1,7 +1,7 @@
 //! 统一执行与风控。
 //!
 //! 策略只产出下单意图（[`OrderIntent`]），由这里统一完成：
-//! 风控检查 → 市价开仓 → 在交易所挂止损/止盈条件单 → 到期市价平仓 → 记录。
+//! 风控检查 → 开仓 → 在交易所挂止损/止盈条件单 → 核对出场成交。
 //! 所有策略的成交都写入 `trade` 表，并在页面的「下单记录」里展示。
 //!
 //! 本机账号设置优先于环境变量：
@@ -10,7 +10,6 @@
 //! - `live`：币安实盘，必须额外设置确认变量，单笔金额上限默认更低。
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +18,7 @@ use ccxt_pro::exchange::ExchangeRuntime;
 use ccxt_pro::exchange_generated::ExchangeBase;
 use ccxt_pro::exchanges::binanceusdm::BinanceusdmCore;
 use ccxt_pro::{runtime::call_typed, Config, Value as ExchangeValue};
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,25 +27,25 @@ use uuid::Uuid;
 
 use crate::binance::{number, outbound_proxy, Binance, Contract};
 use crate::now_ms;
+use crate::spike_log::SpikeTrace;
 use crate::store::Store;
-use crate::strategy::{spike_deadline, Rule, SPIKE_DEADLINE_MS};
+use crate::strategy::{Rule, SpikeTrailing, MARKET_SPIKE_ID};
 
 mod add_entry;
 mod exit_orders;
 mod order_updates;
+mod signing;
 mod spike_exits;
 pub use exit_orders::PositionRequest;
 use exit_orders::{execution_uncertain, LIMIT_EXIT};
-pub(crate) use add_entry::PreparedIncrease;
+use signing::TradingClient;
 
 pub const LIVE_CONFIRMATION: &str = "YES_I_UNDERSTAND_REAL_MONEY";
-pub(crate) const ENTRY_DEADLINE_ERROR: &str = "开仓超时：价格触发后 8 秒内未能提交订单。";
-const ENTRY_RISK_CHECK_DELAY_MS: i64 = 2_500;
-const MAX_PREPARED_RISK_AGE_MS: i64 = 3_500;
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const HOLD_EXPIRED_REASON: &str = "持仓到期，市价平仓";
 const ENTRY_RECOVERY_GRACE_MS: i64 = 30_000;
 const BALANCE_CACHE_MS: i64 = 15_000;
-const EXECUTION_RETRY_MS: i64 = 60_000;
+pub(crate) const EXECUTION_RETRY_MS: i64 = 60_000;
 pub(crate) const HISTORY_LIMIT: i64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,13 +144,17 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
+        Self::load_saved(path).unwrap_or_else(Self::from_env)
+    }
+
+    fn load_saved(path: &Path) -> Option<Self> {
         match std::fs::read(path) {
-            Ok(content) => match serde_json::from_slice::<AccountConfig>(&content) {
+            Ok(content) => Some(match serde_json::from_slice::<AccountConfig>(&content) {
                 Ok(account) => Self::from_account(&account),
                 Err(_) => Self::unreadable_account(),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::from_env(),
-            Err(_) => Self::unreadable_account(),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(Self::unreadable_account()),
         }
     }
 
@@ -174,7 +178,7 @@ impl Settings {
         })
     }
 
-    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+    pub(super) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         let requested = get("PLAYGROUND_TRADING_MODE")
             .map(|mode| mode.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "off".into());
@@ -236,21 +240,23 @@ pub struct OrderIntent {
     pub symbol: String,
     pub side: Side,
     pub leverage: u32,
-    pub(crate) entry_budget: Option<EntryBudget>,
+    pub(crate) entry_budget: Option<f64>,
     pub(crate) spike_exit: Option<SpikeExitPlan>,
+    pub(crate) ioc_limit: Option<f64>,
     /// Price distance from entry, in percent (e.g. 1.5 means 1.5%).
     pub stop_loss_percent: f64,
     pub take_profit_percent: f64,
     /// Favorable distance from the fill for an automatic limit exit.
     pub limit_exit_percent: f64,
-    pub max_hold_seconds: u64,
+    pub max_hold_seconds: Option<u64>,
     pub note: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EntryBudget {
-    pub target_notional: f64,
-    pub max_round_notional: f64,
+impl OrderIntent {
+    fn hold_deadline_from(&self, time: i64) -> Option<i64> {
+        if self.strategy_id == MARKET_SPIKE_ID { return None; }
+        self.max_hold_seconds.map(|seconds| time + seconds as i64 * 1_000)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,16 +268,9 @@ pub(crate) struct SpikeExitPlan {
     pub target: f64,
 }
 
-impl SpikeExitPlan {
-    pub(crate) fn from_low(level: u32, trigger_time: i64, low: f64, target: f64) -> Self {
-        Self { level, trigger_time, stop: low * 0.98, target }
-    }
-}
-
-pub(crate) struct RoundOrder<'a> {
-    pub round_id: &'a str,
-    pub signal_id: &'a str,
-    pub increase: Option<RoundIncrease<'a>>,
+pub(crate) struct SpikeRound {
+    pub max_notional: f64,
+    pub trailing: SpikeTrailing,
 }
 
 pub(crate) struct PreparedEntry {
@@ -288,11 +287,6 @@ struct EntryRiskSnapshot {
     mark: f64,
 }
 
-pub(crate) struct RoundIncrease<'a> {
-    pub trade_id: &'a str,
-    pub max_position_notional: f64,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Execution {
@@ -301,7 +295,7 @@ pub struct Execution {
 }
 
 impl Execution {
-    fn average(&self) -> f64 {
+    pub(crate) fn average(&self) -> f64 {
         self.quote / self.filled
     }
 }
@@ -356,7 +350,7 @@ pub struct Trade {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_spike_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    latest_spike_protection: Option<SpikeExitPlan>,
+    spike_trailing: Option<SpikeTrailing>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verify_increase_protection: bool,
     pub mode: Mode,
@@ -377,7 +371,7 @@ pub struct Trade {
     pub take_profit_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_limit_exit_percent: Option<f64>,
-    pub deadline: i64,
+    pub deadline: Option<i64>,
     /// opening | open | closing | closed | failed
     pub status: String,
     pub opened_at: i64,
@@ -396,7 +390,19 @@ pub struct StrategyRef {
 }
 
 impl Trade {
-    fn to_value(&self) -> Value {
+    fn hold_expired(&self, now: i64) -> bool {
+        self.strategy.id != MARKET_SPIKE_ID && self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn pending_close_reason(&self, now: i64) -> Option<&str> {
+        if self.status == "closing" {
+            Some(self.exit_reason.as_deref().unwrap_or("市价平掉剩余仓位"))
+        } else {
+            self.hold_expired(now).then(|| self.exit_reason.as_deref().unwrap_or(HOLD_EXPIRED_REASON))
+        }
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
@@ -404,7 +410,7 @@ impl Trade {
         public_trade(self.to_value())
     }
 
-    fn order_needs_execution(&self, order: &TradeOrder) -> bool {
+    pub(crate) fn order_needs_execution(&self, order: &TradeOrder) -> bool {
         order.execution.as_ref().is_none_or(|execution| execution.filled < order.filled_amount())
             && (order.exchange_id.is_some() || (order.kind == "entry" && order.client_order_id.is_some()))
             && (matches!(order.status.as_str(), "filled" | "triggered" | "placed")
@@ -419,13 +425,16 @@ type TradeResult<T> = Result<T, String>;
 fn public_trade(mut trade: Value) -> Value {
     if let Some(record) = trade.as_object_mut() {
         record.remove("accountFingerprint");
+        if record.get("strategy").and_then(|strategy| strategy["id"].as_str()) == Some(MARKET_SPIKE_ID) {
+            record.insert("deadline".into(), Value::Null);
+        }
     }
     trade
 }
 
 struct Account {
     settings: Settings,
-    exchange: Option<Mutex<BinanceusdmCore>>,
+    exchange: Option<Mutex<TradingClient>>,
     revision: Uuid,
     fingerprint: Option<String>,
 }
@@ -469,6 +478,10 @@ impl Trader {
     }
 
     pub async fn change_account(&self, change: AccountChange) -> TradeResult<()> {
+        let logout = matches!(&change, AccountChange::Logout { .. });
+        if logout && self.store.rule().map_err(|_| "无法读取策略运行状态。")?.enabled {
+            return Err("策略正在运行，请先停止策略再登出币安账号。".into());
+        }
         let _operation = self.operations.lock().await;
         let mut account = self.account.write().await;
         let config = match change {
@@ -507,9 +520,9 @@ impl Trader {
             let mut core = exchange.lock().await;
             require_hedge_mode(&mut core).await?;
         }
-        self.store.disable_auto_trade().map_err(|_| "无法关闭旧账号的自动下单设置。")?;
-        crate::store::write_private_json(&self.store.trading_account_path(), &config)
-            .map_err(|_| "无法保存币安账号设置。")?;
+        self.store.save_trading_account(&config, logout, || {
+            self.check_saved_account(&account).map_err(Into::into)
+        }).map_err(|error| error.to_string())?;
         *account = next;
         self.account_revision.send_replace(account.revision);
         self.invalidate_balance().await;
@@ -525,6 +538,7 @@ impl Trader {
         json!({
             "mode": settings.mode,
             "accountRevision": account.revision.to_string(),
+            "logoutBlockedByStrategy": self.store.rule().is_ok_and(|rule| rule.enabled),
             "enabled": settings.enabled(),
             "problem": settings.problem,
             "limits": {
@@ -542,7 +556,14 @@ impl Trader {
         self.store.delete_finished_trades(ids)
     }
 
-    async fn balance(&self, exchange: Option<&Mutex<BinanceusdmCore>>) -> Value {
+    async fn refresh_signing_clock(&self) {
+        let account = self.account.read().await;
+        let Some(exchange) = &account.exchange else { return; };
+        let Ok(mut client) = exchange.try_lock() else { return; };
+        client.refresh_if_due().await;
+    }
+
+    async fn balance(&self, exchange: Option<&Mutex<TradingClient>>) -> Value {
         let Some(exchange) = exchange else {
             return Value::Null;
         };
@@ -556,7 +577,7 @@ impl Trader {
         let Ok(mut core) = exchange.try_lock() else {
             return cache.as_ref().map(|(_, value)| value.clone()).unwrap_or(Value::Null);
         };
-        let rows = call_typed(core.fapi_private_v3_get_balance(&[ExchangeValue::from_json(&json!({}))]))
+        let rows = core.signed(&[empty()], |core, args| Box::pin(core.fapi_private_v3_get_balance(args)))
             .await
             .map(|value| value.to_json());
         drop(core);
@@ -582,16 +603,41 @@ impl Trader {
     }
 
     pub async fn auto_account_revision(&self) -> Option<Uuid> {
-        let _operation = self.operations.lock().await;
+        let account = self.account.read().await;
+        account.exchange.as_ref().map(|_| account.revision)
+    }
+
+    fn check_saved_account(&self, account: &Account) -> TradeResult<()> {
+        let saved = self.store.trading_account_path().and_then(|path| Settings::load_saved(&path));
+        if saved.is_some_and(|settings| settings != account.settings) {
+            return Err("币安账号设置已更新，请核对当前账号后重试。".into());
+        }
+        Ok(())
+    }
+
+    fn order_exchange<'a>(&self, account: &'a Account, revision: Uuid) -> TradeResult<&'a Mutex<TradingClient>> {
+        let exchange = entry_exchange(account, revision)?;
+        self.check_saved_account(account)?;
+        Ok(exchange)
+    }
+
+    async fn refresh_saved_account(&self) {
+        let Some(path) = self.store.trading_account_path() else { return; };
+        let Some(settings) = Settings::load_saved(&path) else { return; };
+        if self.account.read().await.settings == settings { return; }
+        let Ok(_operation) = self.operations.try_lock() else { return; };
         let mut account = self.account.write().await;
-        // Another local instance can update the account saved in the same directory.
-        let settings = Settings::load(&self.store.trading_account_path());
+        let Some(settings) = Settings::load_saved(&path) else { return; };
+        if account.exchange.is_some() && (self.store.rule().map_or(true, |rule| rule.enabled)
+            || self.store.active_trades().map_or(true, |trades| !trades.is_empty()))
+        {
+            return;
+        }
         if account.settings != settings {
             *account = Account::new(settings);
             self.account_revision.send_replace(account.revision);
             self.invalidate_balance().await;
         }
-        account.exchange.as_ref().map(|_| account.revision)
     }
 
     pub async fn save_automatic_rule(&self, rule: Rule, account_revision: Uuid) -> TradeResult<()> {
@@ -599,59 +645,56 @@ impl Trader {
         if account.revision != account_revision || account.exchange.is_none() {
             return Err("币安账号状态已变化，请核对当前账号后重新保存自动下单设置。".into());
         }
-        self.store.save_rule(rule).map_err(|_| "无法保存后台监控设置。".into())
+        self.store.save_rule_guarded(rule, || self.check_saved_account(&account).map_err(Into::into))
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn prepare_spike_entry(
         &self, contract: &Contract, side: Side, trigger: i64,
     ) -> TradeResult<Option<PreparedEntry>> {
-        let Some(revision) = self.auto_account_revision().await else { return Ok(None); };
-        let unified = format!("{}/{}:{}", contract.base, contract.quote, contract.quote);
-        let market = {
-            let account = self.account.read().await;
-            let exchange = entry_exchange(&account, revision)?;
-            let mut core = exchange.lock().await;
-            entry_market(&mut core, &unified).await?
+        let trace = SpikeTrace::new(&contract.id, trigger);
+        let Some(revision) = trace.measure("load_entry_account", self.auto_account_revision()).await else {
+            trace.event("entry_account", "unavailable", Value::Null);
+            return Ok(None);
         };
-        let delay = (trigger + ENTRY_RISK_CHECK_DELAY_MS - now_ms()).max(0) as u64;
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        let account = self.account.read().await;
+        let unified = format!("{}/{}:{}", contract.base, contract.quote, contract.quote);
+        let account = trace.measure("risk_account_lock", self.account.read()).await;
         let exchange = entry_exchange(&account, revision)?;
-        let risk = read_entry_risk(&mut *exchange.lock().await, &contract.id, side).await?;
+        let mut core = trace.measure("risk_exchange_lock", exchange.lock()).await;
+        let market = trace.measure_result("load_entry_market", entry_market(&mut core, &unified)).await?;
+        let risk = read_entry_risk(&mut core, trace, &contract.id, side).await?;
         Ok(Some(PreparedEntry { revision, trigger, unified, market, risk }))
     }
 
     pub(crate) async fn submit_prepared_spike(
-        &self, intent: OrderIntent, prepared: PreparedEntry, round: RoundOrder<'_>,
-        guard: impl Fn(bool) -> TradeResult<()>,
+        &self, intent: OrderIntent, prepared: PreparedEntry, round_id: &str,
+        round: SpikeRound, guard: impl Fn(bool) -> TradeResult<()>,
     ) -> TradeResult<Value> {
-        self.submit_entry(intent, prepared.revision, round, Some(prepared), guard).await
+        self.submit_entry(intent, prepared.revision, round_id, Some(prepared), Some(round), guard).await
     }
 
     #[cfg(test)]
     pub(crate) async fn submit_guarded(
         &self, intent: OrderIntent, account_revision: Uuid,
-        round: RoundOrder<'_>,
+        round_id: &str,
         guard: impl Fn(bool) -> TradeResult<()>,
     ) -> TradeResult<Value> {
-        self.submit_entry(intent, account_revision, round, None, guard).await
+        self.submit_entry(intent, account_revision, round_id, None, None, guard).await
     }
 
     async fn submit_entry(
-        &self, intent: OrderIntent, account_revision: Uuid, round: RoundOrder<'_>,
-        prepared: Option<PreparedEntry>, guard: impl Fn(bool) -> TradeResult<()>,
+        &self, intent: OrderIntent, account_revision: Uuid, round_id: &str,
+        prepared: Option<PreparedEntry>, round: Option<SpikeRound>, guard: impl Fn(bool) -> TradeResult<()>,
     ) -> TradeResult<Value> {
         let trigger = prepared.as_ref().map(|prepared| prepared.trigger)
             .or_else(|| intent.spike_exit.map(|plan| plan.trigger_time));
-        let _operation = before_entry_deadline(trigger, self.operations.lock()).await?;
-        let account = before_entry_deadline(trigger, self.account.read()).await?;
-        guard(false)?;
+        let trace = SpikeTrace::new(&intent.symbol, trigger);
+        let _operation = trace.measure("wait_order_operation_lock", self.operations.lock()).await;
+        let account = trace.measure("wait_order_account_lock", self.account.read()).await;
+        check_order_guard(trace, "order_guard_initial", &guard, false)?;
         let settings = &account.settings;
-        let exchange = entry_exchange(&account, account_revision)?;
+        let exchange = self.order_exchange(&account, account_revision)?;
         Self::check_intent(settings, &intent)?;
-        if let Some(increase) = &round.increase {
-            return self.increase_round_trade(&account, exchange, &intent, &round, increase, None, &guard).await;
-        }
         let matches_account = |trade: &Value| trade["mode"] == json!(settings.mode)
             && account.matches_key(trade["accountFingerprint"].as_str());
         let check_risk = |rows: &[Value]| -> TradeResult<()> {
@@ -669,34 +712,33 @@ impl Trader {
         };
         let active = self.store.active_trades().map_err(|_| "无法读取进行中的交易。")?;
         check_risk(&active)?;
-        let mut core = before_entry_deadline(trigger, exchange.lock()).await?;
+        let mut core = trace.measure("wait_order_exchange_lock", exchange.lock()).await;
         let (unified, market, risk) = if let Some(prepared) = prepared {
-            let risk = if now_ms() - prepared.risk.checked_at <= MAX_PREPARED_RISK_AGE_MS {
-                prepared.risk
-            } else {
-                before_entry_deadline(trigger, read_entry_risk(&mut core, &intent.symbol, intent.side)).await??
-            };
-            (prepared.unified, prepared.market, risk)
+            trace.event("entry_risk_snapshot", "reused", json!({"ageMs":now_ms() - prepared.risk.checked_at}));
+            (prepared.unified, prepared.market, prepared.risk)
         } else {
             let contract = self.market_data.contract(&intent.symbol).await
                 .map_err(|_| "无法读取币安合约列表，请稍后重试。")?
                 .ok_or_else(|| format!("{} 不是可交易的币安 USDT 永续合约。", intent.symbol))?;
             let unified = format!("{}/{}:{}", contract.base, contract.quote, contract.quote);
             let market = entry_market(&mut core, &unified).await?;
-            let risk = read_entry_risk(&mut core, &intent.symbol, intent.side).await?;
+            let risk = read_entry_risk(&mut core, trace, &intent.symbol, intent.side).await?;
             (unified, market, risk)
         };
         let shared_leverage = active.iter().any(|trade| matches_account(trade) && trade["symbol"] == intent.symbol.as_str())
             || risk.opposite_exposure;
         let mark = risk.mark;
-        let amount = market_order_amount(
-            &market, mark, settings.max_notional, intent.entry_budget.map(|budget| budget.target_notional),
-        )?;
-        if let Some(plan) = intent.spike_exit {
-            spike_exits::check_initial_stop(&core, &unified, plan, mark)?;
+        let budget = intent.entry_budget.map(|budget| round.as_ref().map_or(budget, |round| budget.min(round.max_notional)));
+        let limit = intent.ioc_limit.map(|cap| spike_exits::round_stop(&core.core, &unified, cap)).transpose()?;
+        let amount = match limit {
+            Some(price) => limit_entry_amount(&market, price, settings.max_notional.min(budget.unwrap_or(settings.max_notional)))?,
+            None => market_order_amount(&market, mark, settings.max_notional, budget)?,
+        };
+        if let Some(plan) = intent.spike_exit.filter(|_| limit.is_none()) {
+            spike_exits::check_initial_stop(&core.core, &unified, plan, mark)?;
         }
 
-        guard(false)?;
+        check_order_guard(trace, "order_guard_after_risk", &guard, false)?;
         let now = now_ms();
         let mut trade = Trade {
             id: Uuid::new_v4().to_string(),
@@ -704,10 +746,10 @@ impl Trader {
                 id: intent.strategy_id.clone(),
                 name: intent.strategy_name.clone(),
             },
-            round_id: Some(round.round_id.to_owned()),
-            max_round_notional: intent.entry_budget.map(|budget| budget.max_round_notional),
+            round_id: Some(round_id.to_owned()),
+            max_round_notional: round.as_ref().map(|round| round.max_notional).or(budget),
             last_spike_level: intent.spike_exit.map(|plan| plan.level),
-            latest_spike_protection: None,
+            spike_trailing: round.map(|round| round.trailing),
             verify_increase_protection: false,
             mode: settings.mode,
             symbol: intent.symbol.clone(),
@@ -716,7 +758,7 @@ impl Trader {
             hedged: true,
             account_fingerprint: account.fingerprint.clone(),
             amount,
-            notional: amount * mark,
+            notional: amount * limit.unwrap_or(mark),
             leverage: intent.leverage,
             entry_price: None,
             stop_loss: None,
@@ -724,7 +766,7 @@ impl Trader {
             stop_loss_percent: intent.stop_loss_percent,
             take_profit_percent: intent.take_profit_percent,
             pending_limit_exit_percent: Some(intent.limit_exit_percent),
-            deadline: now + intent.max_hold_seconds as i64 * 1_000,
+            deadline: intent.hold_deadline_from(now),
             status: "opening".into(),
             opened_at: now,
             closed_at: None,
@@ -734,20 +776,28 @@ impl Trader {
             note: intent.note.clone(),
             orders: Vec::new(),
         };
-        let _trade_operation = self.begin_trade_operation(&trade.id)?;
-        self.store.reserve_trade(&trade.to_value(), |rows| {
-            check_risk(rows)?;
-            let newly_active = rows.iter().filter(|row| matches_account(row) && row["symbol"] == intent.symbol.as_str())
-                .any(|row| !active.iter().any(|old| old["id"] == row["id"]));
-            if newly_active {
-                return Err(format!("{} 正有另一笔交易开仓，请稍后重试。", intent.symbol).into());
-            }
-            Ok(())
-        }).map_err(|error| error.to_string())?;
+        let reservation = trace.stage("reserve_trade");
+        let reserved_trade = (|| {
+            let operation = self.begin_trade_operation(&trade.id)?;
+            self.store.reserve_trade(&trade.to_value(), |rows| {
+                check_risk(rows)?;
+                let newly_active = rows.iter().filter(|row| matches_account(row) && row["symbol"] == intent.symbol.as_str())
+                    .any(|row| !active.iter().any(|old| old["id"] == row["id"]));
+                if newly_active {
+                    return Err(format!("{} 正有另一笔交易开仓，请稍后重试。", intent.symbol).into());
+                }
+                Ok(())
+            }).map_err(|error| error.to_string())?;
+            Ok::<_, String>(operation)
+        })();
+        reservation.finish(if reserved_trade.is_ok() { "completed" } else { "failed" }, json!({
+            "tradeId":trade.id,"mode":trade.mode,"amount":amount,"notional":trade.notional,"markPrice":mark,
+        }));
+        let _trade_operation = reserved_trade?;
         let ready = async {
-            before_entry_deadline(trigger, set_entry_leverage(&mut core, &intent, shared_leverage)).await??;
-            let reserved = reserve_entry_request(&mut core, trigger).await?;
-            guard(true)?;
+            trace.measure_result("set_entry_leverage", set_entry_leverage(&mut core, &intent, shared_leverage)).await?;
+            let reserved = reserve_entry_request(&mut core, trace).await?;
+            check_order_guard(trace, "order_guard_claim", &guard, true)?;
             Ok::<_, String>(reserved)
         }.await;
         let reserved = match ready {
@@ -764,37 +814,24 @@ impl Trader {
 
         let client_id = format!("pg-{}", Uuid::new_v4().simple());
         let mut pending = order_record("entry", intent.side.entry(), amount, None, &Value::Null, "placed");
+        pending.limit_price = limit;
         pending.client_order_id = Some(client_id.clone());
         pending.spike_exit = intent.spike_exit;
+        trade.opened_at = pending.time;
+        trade.deadline = intent.hold_deadline_from(pending.time);
         trade.orders.push(pending);
-        self.save(&trade)?;
-        let params = spike_order_params(&client_id, intent.side, trigger, now_ms());
-        let params = match params {
-            Ok(params) => params,
-            Err(error) => {
-                trade.status = "failed".into();
-                trade.pending_limit_exit_percent = None;
-                trade.error = Some(error.clone());
-                trade.closed_at = Some(now_ms());
-                trade.orders[0].status = "failed".into();
-                self.save(&trade)?;
-                return Err(error);
-            }
-        };
-        let prior_rate_limit = core.enableRateLimit.clone();
-        if reserved {
-            // The exclusive client lock is held, and this exact endpoint has already been charged.
-            core.enableRateLimit = ExchangeValue::Bool(false);
-        }
-        let entry = place_market(
+        self.save_pending_order(trace, &trade, &client_id)?;
+        let entry = submit_entry_order(
+            trace,
             &mut core,
             &unified,
             intent.side.entry(),
             amount,
-            params,
+            limit,
+            spike_order_params(&client_id, intent.side),
+            reserved,
         )
         .await;
-        core.enableRateLimit = prior_rate_limit;
         let entry = match entry {
             Ok(order) => order,
             Err(error) if execution_uncertain(&error) => {
@@ -803,20 +840,30 @@ impl Trader {
                 return Ok(trade.public_value());
             }
             Err(error) => {
-                let expired = trigger.is_some() && error.is("InvalidNonce") && error.to_string().contains("recvWindow");
                 let error = readable(&error);
                 trade.status = "failed".into();
                 trade.pending_limit_exit_percent = None;
-                trade.error = Some(if expired { ENTRY_DEADLINE_ERROR.into() } else { format!("开仓失败：{error}") });
+                trade.error = Some(format!("开仓失败：{error}"));
                 trade.closed_at = Some(now_ms());
                 trade.orders[0] = failed_order("entry", intent.side.entry(), amount, None, &error);
+                trade.orders[0].limit_price = limit;
                 self.save(&trade)?;
                 return Err(trade.error.clone().unwrap_or_default());
             }
         };
-        let mut entry_record = order_record("entry", intent.side.entry(), amount, None, &entry, "filled");
+        let mut entry_record = order_record("entry", intent.side.entry(), amount, None, &entry, "placed");
+        entry_record.limit_price = limit;
+        entry_record.client_order_id = Some(client_id);
+        entry_record.spike_exit = intent.spike_exit;
+        if limit.is_some() && ioc_unfilled(&entry["info"]) {
+            entry_record.status = "canceled".into();
+            trade.orders[0] = entry_record;
+            self.finish_unfilled_ioc(&mut trade)?;
+            return Ok(trade.public_value());
+        }
         let entry_price = match entry_record.average {
             Some(price) => Some(price),
+            None if limit.is_some() => None,
             None => position_rows(&mut core, &intent.symbol).await.ok()
                 .map(|rows| position_value(&rows, &intent.symbol, intent.side.position_side(), "entryPrice"))
                 .filter(|price| *price > 0.0),
@@ -826,13 +873,19 @@ impl Trader {
             trade.amount = execution.filled;
             trade.notional = execution.quote;
         }
-        entry_record.client_order_id = Some(client_id);
-        entry_record.spike_exit = intent.spike_exit;
         trade.orders[0] = entry_record;
         if entry_price.is_some() && (intent.spike_exit.is_none() || entry_recorded(&trade)) {
+            trade.orders[0].status = "filled".into();
+            if let Some(filled_at) = entry["lastTradeTimestamp"].as_i64().or_else(|| entry["info"]["updateTime"].as_i64())
+                .filter(|time| limit.is_some() && *time >= trade.opened_at && *time <= now_ms() + 1_000)
+            {
+                trade.opened_at = filled_at;
+                trade.deadline = intent.hold_deadline_from(filled_at);
+            }
             trade.status = "open".into();
             self.save(&trade)?;
-            self.setup_automatic_exits(&mut core, &mut trade).await?;
+            let exits = self.setup_automatic_exits(&mut core, &mut trade).await;
+            if limit.is_none() { exits?; }
         } else {
             trade.error = Some("开仓均价待币安核对，确认后将自动挂出场单。".into());
             self.save(&trade)?;
@@ -842,17 +895,31 @@ impl Trader {
         Ok(trade.public_value())
     }
 
+    fn finish_unfilled_ioc(&self, trade: &mut Trade) -> TradeResult<()> {
+        trade.status = "failed".into();
+        trade.amount = 0.0;
+        trade.notional = 0.0;
+        trade.pending_limit_exit_percent = None;
+        trade.error = Some("IOC 限价单未成交，剩余委托已取消。".into());
+        trade.closed_at = Some(now_ms());
+        self.save(trade)
+    }
+
     fn check_intent(settings: &Settings, intent: &OrderIntent) -> TradeResult<()> {
-        if intent.entry_budget.is_some_and(|budget| {
-            !budget.target_notional.is_finite() || budget.target_notional <= 0.0
-                || !budget.max_round_notional.is_finite() || budget.target_notional > budget.max_round_notional
-        }) {
-            return Err("下单金额与最高投入金额设置无效。".into());
+        if intent.entry_budget.is_some_and(|budget| !budget.is_finite() || budget <= 0.0) {
+            return Err("下单金额设置无效。".into());
         }
         if intent.leverage < 1 || intent.leverage > settings.max_leverage {
             return Err(format!("杠杆必须在 1 到 {} 倍之间。", settings.max_leverage));
         }
-        if !(0.1..=20.0).contains(&intent.stop_loss_percent) {
+        if let Some(limit) = intent.ioc_limit {
+            if intent.side != Side::Long || !limit.is_finite() || limit <= 0.0
+                || !intent.spike_exit.is_some_and(|plan| plan.stop.is_finite() && plan.stop > 0.0 && plan.stop < limit)
+                || !(intent.take_profit_percent > 0.0 && intent.take_profit_percent <= 100.0)
+            {
+                return Err("IOC 限价、原始参考价或观察期涨幅无效。".into());
+            }
+        } else if !(0.1..=20.0).contains(&intent.stop_loss_percent) {
             return Err("止损幅度必须在 0.1% 到 20% 之间。".into());
         }
         // The stop must trigger before liquidation; keep a margin below 1/leverage.
@@ -863,13 +930,15 @@ impl Trader {
                 80.0 / intent.leverage as f64
             ));
         }
-        if !(0.1..=50.0).contains(&intent.take_profit_percent) {
+        if intent.ioc_limit.is_none() && !(0.1..=50.0).contains(&intent.take_profit_percent) {
             return Err("止盈幅度必须在 0.1% 到 50% 之间。".into());
         }
-        if !(0.0 < intent.limit_exit_percent && intent.limit_exit_percent < intent.take_profit_percent) {
+        if intent.ioc_limit.is_none() && !(0.0 < intent.limit_exit_percent && intent.limit_exit_percent < intent.take_profit_percent) {
             return Err("自动平仓限价幅度必须大于 0，且小于止盈触发幅度。".into());
         }
-        if !(60..=86_400).contains(&intent.max_hold_seconds) {
+        if intent.strategy_id != MARKET_SPIKE_ID
+            && !intent.max_hold_seconds.is_some_and(|seconds| (60..=86_400).contains(&seconds))
+        {
             return Err("最长持仓时间必须在 1 分钟到 24 小时之间。".into());
         }
         if !crate::routes::valid_symbol(&intent.symbol) {
@@ -943,6 +1012,16 @@ impl Trader {
                 if trade.status == "opening" {
                     if now_ms() - trade.opened_at < ENTRY_RECOVERY_GRACE_MS { continue; }
                     if recovering || trade.orders.is_empty() {
+                        if let Some(entry) = trade.orders.first().filter(|order| order.limit_price.is_some()) {
+                            if let Some(snapshot) = fetch_order_snapshot(&mut core, &trade, entry).await {
+                                if ioc_unfilled(&snapshot) {
+                                    trade.orders[0].status = "canceled".into();
+                                    trade.orders[0].exchange_id = order_id(&snapshot["orderId"]);
+                                    let _ = self.finish_unfilled_ioc(&mut trade);
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(entry) = trade.orders.first_mut().filter(|order| order.status == "placed") {
                             entry.status = "failed".into();
                         }
@@ -955,8 +1034,7 @@ impl Trader {
                     }
                 }
                 self.finish_exchange_exit(&mut core, &mut trade).await;
-            } else if trade.status == "closing" || now_ms() >= trade.deadline {
-                let reason = trade.exit_reason.clone().unwrap_or_else(|| "持仓到期，市价平仓".into());
+            } else if let Some(reason) = trade.pending_close_reason(now_ms()).map(str::to_owned) {
                 self.close_locked(&mut core, &mut trade, &reason).await;
             } else {
                 self.refresh_pending_exits(&mut core, &mut trade).await;
@@ -1019,7 +1097,7 @@ impl Trader {
                         }
                         continue;
                     }
-                    if let Err(error) = call_typed(core.load_markets(&[ExchangeValue::Bool(false)])).await {
+                    if let Err(error) = call_typed(core.core.load_markets(&[ExchangeValue::Bool(false)])).await {
                         trade.error = Some(format!("出场挂单等待市场数据：{}", readable(&error)));
                         let _ = self.save(&trade);
                         continue;
@@ -1031,7 +1109,7 @@ impl Trader {
         drop(_operation);
     }
 
-    async fn recover_automatic_entry(&self, core: &mut BinanceusdmCore, trade: &mut Trade, position: f64) -> bool {
+    async fn recover_automatic_entry(&self, core: &mut TradingClient, trade: &mut Trade, position: f64) -> bool {
         if position * trade.side.sign() <= 0.0 { return false; }
         if trade.entry_price.is_none() {
             let Ok(rows) = position_rows(core, &trade.symbol).await else { return false; };
@@ -1047,7 +1125,7 @@ impl Trader {
     }
 
     /// Finalize after the position is gone and working exits have been reconciled.
-    async fn finish_exchange_exit(&self, core: &mut BinanceusdmCore, trade: &mut Trade) {
+    async fn finish_exchange_exit(&self, core: &mut TradingClient, trade: &mut Trade) {
         if let Err(error) = self.cancel_exits(core, trade, None).await {
             trade.status = "closing".into();
             trade.error = Some(format!("仓位已平，仍在核对剩余挂单：{error}"));
@@ -1073,7 +1151,7 @@ impl Trader {
     }
 
     /// Releases the limit order's reserved quantity before closing the remainder.
-    async fn close_locked(&self, core: &mut BinanceusdmCore, trade: &mut Trade, reason: &str) {
+    async fn close_locked(&self, core: &mut TradingClient, trade: &mut Trade, reason: &str) {
         trade.status = "closing".into();
         trade.pending_limit_exit_percent = None;
         let _ = self.save(trade);
@@ -1137,8 +1215,17 @@ impl Trader {
 
     fn save(&self, trade: &Trade) -> TradeResult<()> {
         self.store
-            .save_trade(&trade.to_value())
+            .save_managed_trade(trade)
             .map_err(|error| format!("保存交易记录失败：{error}"))
+    }
+
+    fn save_pending_order(&self, trace: SpikeTrace<'_>, trade: &Trade, client_id: &str) -> TradeResult<()> {
+        let stage = trace.stage("save_pending_order");
+        let saved = self.save(trade);
+        stage.finish(if saved.is_ok() { "completed" } else { "failed" }, json!({
+            "tradeId":trade.id,"clientOrderId":client_id,
+        }));
+        saved
     }
 
     async fn invalidate_balance(&self) {
@@ -1204,8 +1291,11 @@ impl Trader {
 /// Background loop: checks active trades every few seconds until shutdown.
 pub async fn supervise(trader: Arc<Trader>, mut stop: watch::Receiver<bool>) {
     let order_updates = order_updates::supervise(Arc::clone(&trader), stop.clone());
+    let trailing = spike_exits::supervise(&trader, stop.clone());
     let periodic = async {
         while !*stop.borrow() {
+            trader.refresh_saved_account().await;
+            trader.refresh_signing_clock().await;
             trader.check().await;
             trader.refresh_executions().await;
             tokio::select! {
@@ -1214,10 +1304,10 @@ pub async fn supervise(trader: Arc<Trader>, mut stop: watch::Receiver<bool>) {
             }
         }
     };
-    tokio::join!(periodic, order_updates);
+    tokio::join!(periodic, order_updates, trailing);
 }
 
-fn trading_client(settings: &Settings) -> BinanceusdmCore {
+fn trading_client(settings: &Settings) -> TradingClient {
     let mut config = Config::new()
         .api_key(&settings.api_key)
         .secret(&settings.secret)
@@ -1232,24 +1322,29 @@ fn trading_client(settings: &Settings) -> BinanceusdmCore {
     if settings.mode == Mode::Demo {
         core.parent.enable_demo_trading(ExchangeValue::Bool(true));
     }
-    core
+    TradingClient::new(core, settings.mode)
 }
 
 /// Turns an exchange error into a short message for the page.
 fn readable(error: &ccxt_pro::ExchangeError) -> String {
-    let message = error.message.trim();
-    // Binance errors look like `binanceusdm {"code":-2019,"msg":"Margin is insufficient."}`.
-    if let Some(start) = message.find('{') {
-        if let Ok(body) = serde_json::from_str::<Value>(&message[start..]) {
-            if let Some(text) = body["msg"].as_str() {
-                return match body["code"].as_i64() {
-                    Some(code) => format!("{text}（{code}）"),
-                    None => text.to_owned(),
-                };
-            }
+    if error.message == signing::CALIBRATION_ERROR {
+        return error.message.clone();
+    }
+    if let Some(body) = binance_error_body(error) {
+        if let Some(text) = body["msg"].as_str() {
+            return match body["code"].as_i64() {
+                Some(code) => format!("{text}（{code}）"),
+                None => text.to_owned(),
+            };
         }
     }
     error.kind.clone()
+}
+
+fn binance_error_body(error: &ccxt_pro::ExchangeError) -> Option<Value> {
+    // Binance errors look like `binanceusdm {"code":-2019,"msg":"Margin is insufficient."}`.
+    let message = error.message.trim();
+    serde_json::from_str(&message[message.find('{')?..]).ok()
 }
 
 fn empty() -> ExchangeValue {
@@ -1260,29 +1355,37 @@ async fn typed(future: impl std::future::Future<Output = ExchangeValue>) -> Trad
     call_typed(future).await.map_err(|error| readable(&error))
 }
 
-async fn before_entry_deadline<T>(trigger: Option<i64>, job: impl Future<Output = T>) -> TradeResult<T> {
-    if let Some(trigger) = trigger {
-        if now_ms() >= trigger + SPIKE_DEADLINE_MS {
-            return Err(ENTRY_DEADLINE_ERROR.into());
-        }
-        return tokio::time::timeout_at(spike_deadline(trigger), job).await
-            .map_err(|_| ENTRY_DEADLINE_ERROR.into());
-    }
-    Ok(job.await)
+async fn signed<C: Sync>(
+    client: &mut TradingClient,
+    context: &C,
+    request: impl for<'a> FnMut(&'a mut BinanceusdmCore, &'a C) -> BoxFuture<'a, ExchangeValue> + Send,
+) -> TradeResult<ExchangeValue> {
+    client.signed(context, request).await.map_err(|error| readable(&error))
 }
 
-async fn reserve_entry_request(core: &mut BinanceusdmCore, trigger: Option<i64>) -> TradeResult<bool> {
-    if trigger.is_none() || core.enableRateLimit.as_bool() != Some(true) {
+fn check_order_guard(
+    trace: SpikeTrace<'_>, event: &'static str, guard: &impl Fn(bool) -> TradeResult<()>, claim: bool,
+) -> TradeResult<()> {
+    let stage = trace.stage(event);
+    let result = guard(claim);
+    let status = if result.is_ok() { "passed" } else { "blocked" };
+    stage.finish(status, json!({"error":result.as_ref().err()}));
+    result
+}
+
+async fn reserve_entry_request(client: &mut TradingClient, trace: SpikeTrace<'_>) -> TradeResult<bool> {
+    let core = &mut client.core;
+    if trace.trigger.is_none() || core.enableRateLimit.as_bool() != Some(true) {
         return Ok(false);
     }
-    let cost = before_entry_deadline(trigger,
-        core.implicit_api_rate_limit_cost("fapi_private_post_order", empty())).await?
+    let cost = trace.measure_result("order_rate_limit_cost",
+        core.implicit_api_rate_limit_cost("fapi_private_post_order", empty())).await
         .map_err(|error| readable(&error))?;
-    before_entry_deadline(trigger, core.throttle(&[cost])).await?;
+    trace.measure("wait_order_rate_limit", core.throttle(&[cost])).await;
     Ok(true)
 }
 
-fn entry_exchange(account: &Account, revision: Uuid) -> TradeResult<&Mutex<BinanceusdmCore>> {
+fn entry_exchange(account: &Account, revision: Uuid) -> TradeResult<&Mutex<TradingClient>> {
     if revision != account.revision {
         return Err("币安账号设置已更新，请核对当前账号后重新确认下单。".into());
     }
@@ -1290,70 +1393,98 @@ fn entry_exchange(account: &Account, revision: Uuid) -> TradeResult<&Mutex<Binan
         .unwrap_or_else(|| "交易未开启，请在「账号设置」中连接币安。".into()))
 }
 
-async fn entry_market(core: &mut BinanceusdmCore, unified: &str) -> TradeResult<Value> {
+async fn entry_market(client: &mut TradingClient, unified: &str) -> TradeResult<Value> {
+    let core = &mut client.core;
     call_typed(core.load_markets(&[ExchangeValue::Bool(false)]))
         .await.map_err(|error| format!("加载交易所市场失败：{}", readable(&error)))?;
     let market = ccxt_pro::get_value(&core.markets, &ExchangeValue::from(unified)).to_json();
     (!market.is_null()).then_some(market).ok_or_else(|| format!("交易客户端中找不到 {unified}。"))
 }
 
-async fn read_entry_risk(core: &mut BinanceusdmCore, symbol: &str, side: Side) -> TradeResult<EntryRiskSnapshot> {
-    require_hedge_mode(core).await?;
+async fn read_entry_risk(core: &mut TradingClient, trace: SpikeTrace<'_>, symbol: &str, side: Side) -> TradeResult<EntryRiskSnapshot> {
+    trace.measure_result("read_position_mode", require_hedge_mode(core)).await?;
     let checked_at = now_ms();
-    let positions = position_rows(core, symbol).await?;
+    let positions = trace.measure_result("read_entry_positions", position_rows(core, symbol)).await?;
     if position_value(&positions, symbol, side.position_side(), "positionAmt").abs() > 0.0 {
+        trace.event("entry_risk", "same-side-position", Value::Null);
         return Err(format!("{symbol} 在交易所已有同方向持仓，本次不下单。"));
     }
-    let opposite_orders = check_open_orders(core, symbol, side).await?;
+    let opposite_orders = trace.measure_result("read_entry_open_orders", check_open_orders(core, symbol, side)).await?;
     let opposite_exposure = opposite_orders
         || position_value(&positions, symbol, side.opposite().position_side(), "positionAmt").abs() > 0.0;
-    let mark = mark_price(core, symbol).await?;
+    let mark = trace.measure_result("read_entry_mark_price", mark_price(core, symbol)).await?;
     Ok(EntryRiskSnapshot { checked_at, opposite_exposure, mark })
 }
 
-fn spike_order_params(client_id: &str, side: Side, trigger: Option<i64>, now: i64) -> TradeResult<Value> {
-    let mut params = json!({
+fn spike_order_params(client_id: &str, side: Side) -> Value {
+    json!({
         "newClientOrderId":client_id, "positionSide":side.position_side(), "newOrderRespType":"RESULT",
-    });
-    if let Some(trigger) = trigger {
-        if now >= trigger + SPIKE_DEADLINE_MS {
-            return Err(ENTRY_DEADLINE_ERROR.into());
-        }
-        // The price trigger uses Binance time. Bind the signed request to the same deadline.
-        params["timestamp"] = json!(trigger);
-        params["recvWindow"] = json!(SPIKE_DEADLINE_MS);
-    }
-    Ok(params)
+    })
 }
 
 async fn place(
-    core: &mut BinanceusdmCore,
+    core: &mut TradingClient,
     symbol: &str,
     side: &str,
     amount: f64,
     params: Value,
 ) -> TradeResult<Value> {
-    place_market(core, symbol, side, amount, params).await.map_err(|error| readable(&error))
+    let order = signed(core, &(symbol, side, amount, params), |core, (symbol, side, amount, params)| {
+        Box::pin(place_market(core, symbol, side, *amount, params))
+    }).await?;
+    Ok(order.to_json())
 }
 
 async fn place_market(
-    core: &mut BinanceusdmCore, symbol: &str, side: &str, amount: f64, params: Value,
-) -> Result<Value, ccxt_pro::ExchangeError> {
-    let order = call_typed(core.create_order(
+    core: &mut BinanceusdmCore, symbol: &str, side: &str, amount: f64, params: &Value,
+) -> ExchangeValue {
+    core.create_order(
         ExchangeValue::from(symbol),
         ExchangeValue::from("market"),
         ExchangeValue::from(side),
         ExchangeValue::Float(amount),
-        &[ExchangeValue::Null, ExchangeValue::from_json(&params)],
-    ))
-    .await?;
-    Ok(order.to_json())
+        &[ExchangeValue::Null, ExchangeValue::from_json(params)],
+    ).await
 }
 
-async fn position_rows(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<Vec<Value>> {
-    let rows = typed(core
-        .fapi_private_v3_get_position_risk(&[ExchangeValue::from_json(&json!({"symbol": symbol}))])).await?
-        .to_json();
+async fn submit_entry_order(
+    trace: SpikeTrace<'_>, core: &mut TradingClient, symbol: &str, side: &str,
+    amount: f64, limit: Option<f64>, params: Value, reserved: bool,
+) -> Result<Value, ccxt_pro::ExchangeError> {
+    let stage = trace.stage_with_details("binance_create_order", json!({
+        "mode":core.mode,"endpoint":"POST /fapi/v1/order","unifiedSymbol":symbol,
+    }));
+    let result = core.signed_with_reservation(reserved, &(symbol, side, amount, limit, params),
+        |core, (symbol, side, amount, limit, params)| Box::pin(async move {
+            if let Some(price) = limit {
+                let mut params = params.clone();
+                params["timeInForce"] = json!("IOC");
+                core.create_order(ExchangeValue::from(*symbol), ExchangeValue::from("limit"),
+                    ExchangeValue::from(*side), ExchangeValue::Float(*amount),
+                    &[ExchangeValue::Float(*price), ExchangeValue::from_json(&params)]).await
+            } else {
+                place_market(core, symbol, side, *amount, params).await
+            }
+        }),
+    ).await.map(|order| order.to_json());
+    match &result {
+        Ok(order) => stage.finish("acknowledged", json!({"exchangeOrderId":order_id(&order["id"])})),
+        Err(error) => {
+            let status = if execution_uncertain(error) { "uncertain" } else { "rejected" };
+            let body = binance_error_body(error);
+            let code = body.as_ref().and_then(|body| body["code"].as_i64());
+            let message = body.as_ref().and_then(|body| body["msg"].as_str());
+            stage.finish(status, json!({
+                "mode":core.mode,"errorKind":error.kind,"exchangeCode":code,"exchangeMessage":message,
+            }));
+        }
+    }
+    result
+}
+
+async fn position_rows(core: &mut TradingClient, symbol: &str) -> TradeResult<Vec<Value>> {
+    let query = [ExchangeValue::from_json(&json!({"symbol": symbol}))];
+    let rows = signed(core, &query, |core, args| Box::pin(core.fapi_private_v3_get_position_risk(args))).await?.to_json();
     match rows {
         Value::Array(rows) => Ok(rows),
         _ => Err("无法解析持仓数据。".into()),
@@ -1373,7 +1504,7 @@ fn position_value(rows: &[Value], symbol: &str, side: &str, field: &str) -> f64 
         .unwrap_or_default()
 }
 
-async fn trade_position(core: &mut BinanceusdmCore, trade: &Trade) -> TradeResult<f64> {
+async fn trade_position(core: &mut TradingClient, trade: &Trade) -> TradeResult<f64> {
     let side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
     Ok(position_value(&position_rows(core, &trade.symbol).await?, &trade.symbol, side, "positionAmt"))
 }
@@ -1387,18 +1518,18 @@ fn closing_order(trade: &Trade, remaining: f64) -> (&'static str, f64, Value) {
     }
 }
 
-async fn require_hedge_mode(core: &mut BinanceusdmCore) -> TradeResult<()> {
-    let config = typed(core.fapi_private_get_position_side_dual(&[empty()])).await?.to_json();
+async fn require_hedge_mode(core: &mut TradingClient) -> TradeResult<()> {
+    let config = signed(core, &[empty()], |core, args| Box::pin(core.fapi_private_get_position_side_dual(args))).await?.to_json();
     if config["dualSidePosition"] != true {
         return Err("请在币安 USDⓈ-M 合约设置中启用双向持仓。".into());
     }
     Ok(())
 }
 
-async fn check_open_orders(core: &mut BinanceusdmCore, symbol: &str, side: Side) -> TradeResult<bool> {
+async fn check_open_orders(core: &mut TradingClient, symbol: &str, side: Side) -> TradeResult<bool> {
     let query = [ExchangeValue::from_json(&json!({"symbol": symbol}))];
-    let orders = typed(core.fapi_private_get_open_orders(&query)).await?.to_json();
-    let triggers = typed(core.fapi_private_get_open_algo_orders(&query)).await?.to_json();
+    let orders = signed(core, &query, |core, args| Box::pin(core.fapi_private_get_open_orders(args))).await?.to_json();
+    let triggers = signed(core, &query, |core, args| Box::pin(core.fapi_private_get_open_algo_orders(args))).await?.to_json();
     let orders = orders.as_array().ok_or("无法读取未成交订单。")?;
     let triggers = triggers.as_array().ok_or("无法读取未成交条件单。")?;
     let pending = orders.iter().chain(triggers);
@@ -1408,10 +1539,10 @@ async fn check_open_orders(core: &mut BinanceusdmCore, symbol: &str, side: Side)
     Ok(pending.into_iter().any(|order| order["positionSide"] == side.opposite().position_side()))
 }
 
-async fn set_entry_leverage(core: &mut BinanceusdmCore, intent: &OrderIntent, shared: bool) -> TradeResult<()> {
+async fn set_entry_leverage(core: &mut TradingClient, intent: &OrderIntent, shared: bool) -> TradeResult<()> {
     if shared {
         let query = [ExchangeValue::from_json(&json!({"symbol": intent.symbol}))];
-        let config = typed(core.fapi_private_get_symbol_config(&query)).await?.to_json();
+        let config = signed(core, &query, |core, args| Box::pin(core.fapi_private_get_symbol_config(args))).await?.to_json();
         let leverage = config.as_array()
             .and_then(|rows| rows.iter().find(|row| row["symbol"] == intent.symbol.as_str()))
             .and_then(|row| number(&row["leverage"]))
@@ -1420,15 +1551,17 @@ async fn set_entry_leverage(core: &mut BinanceusdmCore, intent: &OrderIntent, sh
             return Err(format!("同一合约的多仓和空仓共用杠杆，请使用当前的 {leverage} 倍杠杆。"));
         }
     } else {
-        typed(core.fapi_private_post_leverage(&[ExchangeValue::from_json(&json!({
+        let query = [ExchangeValue::from_json(&json!({
             "symbol": intent.symbol, "leverage": intent.leverage
-        }))])).await.map_err(|error| format!("设置杠杆失败：{error}"))?;
+        }))];
+        signed(core, &query, |core, args| Box::pin(core.fapi_private_post_leverage(args)))
+            .await.map_err(|error| format!("设置杠杆失败：{error}"))?;
     }
     Ok(())
 }
 
-async fn mark_price(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<f64> {
-    let quote = typed(core
+async fn mark_price(core: &mut TradingClient, symbol: &str) -> TradeResult<f64> {
+    let quote = typed(core.core
         .fapi_public_get_premium_index(&[ExchangeValue::from_json(&json!({"symbol": symbol}))])).await?
         .to_json();
     number(&quote["markPrice"])
@@ -1436,8 +1569,28 @@ async fn mark_price(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<f64
         .ok_or_else(|| "无法读取标记价格。".into())
 }
 
+#[cfg(test)]
 fn minimum_order_amount(market: &Value, price: f64, max_notional: f64) -> TradeResult<f64> {
     market_order_amount(market, price, max_notional, None)
+}
+
+fn limit_entry_amount(market: &Value, price: f64, budget: f64) -> TradeResult<f64> {
+    let missing = "无法核对币安限价单的数量、步长或最小名义金额。";
+    let lot = market["info"]["filters"].as_array()
+        .and_then(|filters| filters.iter().find(|item| item["filterType"] == "LOT_SIZE"))
+        .ok_or(missing)?;
+    let step = number(&lot["stepSize"]).filter(|value| *value > 0.0).ok_or(missing)?;
+    let min = number(&lot["minQty"]).ok_or(missing)?;
+    let max = number(&lot["maxQty"]).filter(|value| *value > 0.0).ok_or(missing)?;
+    let min_cost = number(&market["limits"]["cost"]["min"]).filter(|value| *value > 0.0).ok_or(missing)?;
+    let amount = spike_exits::floor_to_step((budget / price).min(max), step);
+    let notional = amount * price;
+    if amount <= 0.0 || amount < min || amount > max || notional < min_cost * (1.0 - f64::EPSILON * 4.0)
+        || notional > budget * (1.0 + f64::EPSILON * 4.0)
+    {
+        return Err(format!("预算 {budget:.8} USDT 内没有满足币安限价单最小金额和数量步长的下单数量。"));
+    }
+    Ok(amount)
 }
 
 fn market_order_amount(
@@ -1498,16 +1651,21 @@ fn binance_execution(order: &Value) -> Option<Execution> {
     confirmed_execution(&order["executedQty"], &order["cumQuote"], &order["avgPrice"])
 }
 
+fn ioc_unfilled(order: &Value) -> bool {
+    matches!(order["status"].as_str(), Some("CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"))
+        && number(&order["executedQty"]) == Some(0.0)
+}
+
 fn order_id(value: &Value) -> Option<String> {
     let id = value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|id| id.to_string()))?;
     (!id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()) && id.bytes().any(|digit| digit != b'0')).then_some(id)
 }
 
-async fn fetch_execution(core: &mut BinanceusdmCore, trade: &Trade, order: &TradeOrder) -> Option<Execution> {
+async fn fetch_order_snapshot(core: &mut TradingClient, trade: &Trade, order: &TradeOrder) -> Option<Value> {
     let mut id = order.exchange_id.clone();
     if order.kind == "stop-loss" || order.kind == "take-profit" {
         let request = [ExchangeValue::from_json(&json!({"algoId": id?}))];
-        let trigger = typed(core.fapi_private_get_algo_order(&request)).await.ok()?.to_json();
+        let trigger = signed(core, &request, |core, args| Box::pin(core.fapi_private_get_algo_order(args))).await.ok()?.to_json();
         id = Some(order_id(&trigger["actualOrderId"])?);
     }
     let query = if let Some(id) = id {
@@ -1516,14 +1674,18 @@ async fn fetch_execution(core: &mut BinanceusdmCore, trade: &Trade, order: &Trad
         json!({"symbol": trade.symbol, "origClientOrderId": order.client_order_id.as_deref()?})
     };
     let request = [ExchangeValue::from_json(&query)];
-    let execution = typed(core.fapi_private_get_order(&request)).await.ok()?.to_json();
+    let execution = signed(core, &request, |core, args| Box::pin(core.fapi_private_get_order(args))).await.ok()?.to_json();
     let position = if trade.hedged { trade.side.position_side() } else { "BOTH" };
     if execution["symbol"] != trade.symbol.as_str() || execution["positionSide"] != position
         || !execution["side"].as_str().is_some_and(|side| side.eq_ignore_ascii_case(&order.side))
     {
         return None;
     }
-    binance_execution(&execution)
+    Some(execution)
+}
+
+async fn fetch_execution(core: &mut TradingClient, trade: &Trade, order: &TradeOrder) -> Option<Execution> {
+    binance_execution(&fetch_order_snapshot(core, trade, order).await?)
 }
 
 fn order_record(kind: &str, side: &str, amount: f64, trigger: Option<f64>, order: &Value, status: &str) -> TradeOrder {
@@ -1589,30 +1751,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spike_order_sends_the_original_trigger_and_refuses_to_start_at_the_deadline() {
-        let trigger = 1_795_000_000_000;
-        let deadline = trigger + 8_000;
-        assert_eq!(
-            spike_order_params("pg-fixture", Side::Long, Some(trigger), deadline).unwrap_err(),
-            ENTRY_DEADLINE_ERROR,
-        );
-        let params = spike_order_params("pg-fixture", Side::Long, Some(trigger), deadline - 1).unwrap();
-        let mut core = trading_client(&settings(&[
-            ("PLAYGROUND_TRADING_MODE", "demo"), ("BINANCE_DEMO_API_KEY", "key"), ("BINANCE_DEMO_API_SECRET", "secret"),
-        ]));
-        ExchangeBase::set_markets(&mut core, ExchangeValue::from_json(&json!([{
-            "id":"BTCUSDT", "symbol":"BTC/USDT:USDT", "base":"BTC", "quote":"USDT", "settle":"USDT",
-            "type":"swap", "swap":true, "linear":true, "contract":true,
-            "precision":{"price":0.01,"amount":0.001}, "info":{"orderTypes":["MARKET"]}
-        }])), &[]);
-        core.mock_response = ExchangeValue::from_json(&json!({
-            "orderId":1,"clientOrderId":"pg-fixture","symbol":"BTCUSDT","status":"FILLED",
-            "executedQty":"0.001","cumQuote":"100","avgPrice":"100000",
-        }));
-        place_market(&mut core, "BTC/USDT:USDT", "buy", 0.001, params).await.unwrap();
-        let body = core.last_request_body.as_str().unwrap();
-        assert!(body.split('&').any(|item| item == format!("timestamp={trigger}")));
-        assert!(body.split('&').any(|item| item == "recvWindow=8000"));
+    async fn spike_orders_use_the_current_trading_clock_even_for_an_older_alert() {
+        let symbol = "BTC/USDT:USDT";
+        let config = Config::new().api_key("fixture-key").secret("fixture-secret").enable_rate_limit(false);
+        for mode in [Mode::Demo, Mode::Live] {
+            let mut client = TradingClient::new(BinanceusdmCore::new(config.clone().into_option()), mode);
+            let offset = -4_000;
+            client.core.mock_response = ExchangeValue::from_json(&json!({"serverTime":crate::clock::system_time_ms() + offset}));
+            client.refresh_if_due().await;
+            ExchangeBase::set_markets(&mut client.core, ExchangeValue::from_json(&json!([{
+                "id":"BTCUSDT", "symbol":symbol, "base":"BTC", "quote":"USDT", "settle":"USDT",
+                "type":"swap", "swap":true, "linear":true, "contract":true,
+                "precision":{"price":0.01,"amount":0.001}, "info":{"orderTypes":["MARKET","LIMIT"]}
+            }])), &[]);
+            client.core.mock_response = ExchangeValue::from_json(&json!({
+                "orderId":1,"clientOrderId":"pg-fixture","symbol":"BTCUSDT","status":"FILLED",
+                "executedQty":"0.001","cumQuote":"100","avgPrice":"100000",
+            }));
+
+            let trigger = now_ms() - 30_000;
+            let params = spike_order_params("pg-fixture", Side::Long);
+            let before = crate::clock::system_time_ms();
+            submit_entry_order(SpikeTrace::new("BTCUSDT", trigger), &mut client, symbol, "buy", 0.001, Some(101000.0), params, false)
+                .await.unwrap();
+            let after = crate::clock::system_time_ms();
+            let body = client.core.last_request_body.as_str().unwrap();
+            let timestamp: i64 = body.split('&').find_map(|field| field.strip_prefix("timestamp="))
+                .unwrap().parse().unwrap();
+            assert!((before + offset - 250..=after + offset + 250).contains(&timestamp));
+            assert!(!body.split('&').any(|field| field == "recvWindow=8000"));
+            assert!(body.split('&').any(|field| field == "timeInForce=IOC"));
+            assert!(body.split('&').any(|field| field == "price=101000"));
+        }
     }
 
     #[test]
@@ -1642,6 +1812,21 @@ mod tests {
         assert_eq!(market_order_amount(&market, 2_000.0, 14.0, Some(16.0)).unwrap(), 0.007);
         assert_eq!(market_order_amount(&market, 2_000.0, 20.0, Some(20.0)).unwrap(), 0.009);
         assert!(market_order_amount(&market, 2_000.0, 20.0, Some(5.5)).unwrap_err().contains("预算"));
+    }
+
+    #[test]
+    fn ioc_sizes_at_the_limit_and_distinguishes_partial_execution_from_zero_fill() {
+        let market = json!({"limits":{"cost":{"min":5}},"info":{"filters":[
+            {"filterType":"MARKET_LOT_SIZE","stepSize":"1"},
+            {"filterType":"LOT_SIZE","stepSize":"0.01","minQty":"0.02","maxQty":"100"}
+        ]}});
+        assert_eq!(limit_entry_amount(&market, 101.0, 50.0).unwrap(), 0.49);
+        assert!(limit_entry_amount(&market, 101.0, 5.0).is_err());
+        let partial = json!({"status":"EXPIRED","executedQty":"0.21","cumQuote":"21.00","avgPrice":"100"});
+        assert!(!ioc_unfilled(&partial));
+        assert_eq!(binance_execution(&partial), Some(Execution { filled: 0.21, quote: 21.0 }));
+        assert!(ioc_unfilled(&json!({"status":"EXPIRED","executedQty":"0"})));
+        assert!(!ioc_unfilled(&json!({"status":"NEW","executedQty":"0"})));
     }
     use std::collections::HashMap;
 
@@ -1698,7 +1883,7 @@ mod tests {
             ("BINANCE_DEMO_API_KEY", "k"),
             ("BINANCE_DEMO_API_SECRET", "s"),
         ]));
-        let api = client.urls.to_json()["api"].clone();
+        let api = client.core.urls.to_json()["api"].clone();
         assert!(api["fapiPrivate"].as_str().unwrap().starts_with("https://demo-fapi.binance.com"));
         assert!(api["fapiPublic"].as_str().unwrap().starts_with("https://demo-fapi.binance.com"));
         let live = trading_client(&settings(&[
@@ -1706,10 +1891,9 @@ mod tests {
             ("BINANCE_API_KEY", "k"),
             ("BINANCE_API_SECRET", "s"),
         ]));
-        assert!(live.urls.to_json()["api"]["fapiPrivate"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://fapi.binance.com"));
+        let api = live.core.urls.to_json()["api"].clone();
+        assert!(api["fapiPrivate"].as_str().unwrap().starts_with("https://fapi.binance.com"));
+        assert!(api["fapiPublic"].as_str().unwrap().starts_with("https://fapi.binance.com"));
     }
 
     #[test]
@@ -1728,15 +1912,22 @@ mod tests {
             leverage: 20,
             entry_budget: None,
             spike_exit: None,
+            ioc_limit: None,
             stop_loss_percent: 5.0,
             take_profit_percent: 2.0,
             limit_exit_percent: 1.5,
-            max_hold_seconds: 600,
+            max_hold_seconds: None,
             note: String::new(),
         };
         assert!(Trader::check_intent(&trader_settings, &intent).unwrap_err().contains("强平"));
         intent.stop_loss_percent = 2.0;
         assert!(Trader::check_intent(&trader_settings, &intent).is_ok());
+        assert_eq!(intent.hold_deadline_from(1_000), None);
+        intent.strategy_id = "other-strategy".into();
+        assert!(Trader::check_intent(&trader_settings, &intent).unwrap_err().contains("最长持仓时间"));
+        intent.max_hold_seconds = Some(600);
+        assert!(Trader::check_intent(&trader_settings, &intent).is_ok());
+        assert_eq!(intent.hold_deadline_from(1_000), Some(601_000));
     }
 
     #[tokio::test]
@@ -1744,13 +1935,13 @@ mod tests {
         let trader = Trader::new(settings(&[]), Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()));
         let intent = OrderIntent {
             strategy_id: MARKET_SPIKE_ID.into(), strategy_name: MARKET_SPIKE_NAME.into(), symbol: "BTCUSDT".into(),
-            side: Side::Long, leverage: 2, entry_budget: None, spike_exit: None, stop_loss_percent: 1.0,
-            take_profit_percent: 1.0, limit_exit_percent: 0.75, max_hold_seconds: 300, note: String::new(),
+            side: Side::Long, leverage: 2, entry_budget: None, spike_exit: None, ioc_limit: None, stop_loss_percent: 1.0,
+            take_profit_percent: 1.0, limit_exit_percent: 0.75, max_hold_seconds: None, note: String::new(),
         };
         assert!(!blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"short"}), &intent));
         assert!(blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"long"}), &intent));
         assert!(blocks_entry(&json!({"symbol":"BTCUSDT","side":"short"}), &intent));
-        let round = RoundOrder { round_id: "BTCUSDT:1:1000", signal_id: "signal", increase: None };
+        let round = "BTCUSDT:1:1000";
         let error = trader.submit_guarded(intent, Uuid::new_v4(), round, |_| Ok(())).await.unwrap_err();
         assert!(error.contains("账号设置已更新"));
         let status = trader.status().await;
@@ -1767,7 +1958,7 @@ mod tests {
             round_id: None,
             max_round_notional: Some(250.0),
             last_spike_level: None,
-            latest_spike_protection: None,
+            spike_trailing: None,
             verify_increase_protection: false,
             mode: Mode::Demo,
             symbol: "BTCUSDT".into(),
@@ -1784,7 +1975,7 @@ mod tests {
             stop_loss_percent: 1.0,
             take_profit_percent: 2.0,
             pending_limit_exit_percent: None,
-            deadline: 2,
+            deadline: Some(2),
             status: "open".into(),
             opened_at: 1,
             closed_at: None,
@@ -1800,6 +1991,17 @@ mod tests {
         let loaded: Trade = serde_json::from_value(active[0].clone()).unwrap();
         assert_eq!(loaded.max_round_notional, Some(250.0));
         assert!(loaded.public_value().get("accountFingerprint").is_none());
+        assert_eq!(loaded.deadline, Some(2));
+        assert!(loaded.public_value()["deadline"].is_null());
+        assert_eq!(loaded.pending_close_reason(3), None);
+        let mut timed = loaded.clone();
+        timed.strategy.id = "other-strategy".into();
+        assert_eq!(timed.pending_close_reason(1), None);
+        assert_eq!(timed.pending_close_reason(2), Some(HOLD_EXPIRED_REASON));
+        let mut closing = loaded.clone();
+        closing.status = "closing".into();
+        closing.exit_reason = Some("手动平仓".into());
+        assert_eq!(closing.pending_close_reason(3), Some("手动平仓"));
         assert_eq!(loaded.side, Side::Short);
         assert_eq!(loaded.mode, Mode::Demo);
         let (side, amount, params) = closing_order(&loaded, -0.004);
@@ -1860,28 +2062,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logout_clears_persisted_credentials_and_keeps_trading_off_after_restart() {
+    async fn logout_requires_stopping_the_strategy_and_clears_saved_credentials() {
         let directory = std::env::temp_dir().join(format!("playground-logout-{}", Uuid::new_v4()));
         let database = directory.join("monitor.sqlite");
         let store = Arc::new(Store::open(&database).unwrap());
-        let path = store.trading_account_path();
+        let path = store.trading_account_path().unwrap();
         crate::store::write_private_json(&path, &json!({
             "mode": "demo", "apiKey": "fixture-key", "secret": "fixture-secret",
         })).unwrap();
-        let trader = Trader::new(Settings::load(&path), store, Arc::new(Binance::new()));
+        let trader = Trader::new(Settings::load(&path), Arc::clone(&store), Arc::new(Binance::new()));
+        let other_instance = Trader::new(Settings::load(&path), store, Arc::new(Binance::new()));
         let revision = trader.account.read().await.revision;
-        assert_eq!(trader.auto_account_revision().await, Some(revision));
+        {
+            let _busy = trader.operations.lock().await;
+            let mut read = Box::pin(trader.auto_account_revision());
+            assert_eq!(futures::poll!(&mut read), std::task::Poll::Ready(Some(revision)));
+        }
         let mut rule = Rule { enabled: true, ..Rule::default() };
+        trader.store.save_rule(rule).unwrap();
+        let logout = || AccountChange::Logout { account_revision: revision.to_string() };
+        assert!(trader.change_account(logout()).await.unwrap_err().contains("请先停止策略"));
+
         rule.continuation.auto_trade = true;
         trader.save_automatic_rule(rule, revision).await.unwrap();
-        trader.change_account(AccountChange::Logout {
-            account_revision: revision.to_string(),
-        }).await.unwrap();
+        assert!(trader.change_account(logout()).await.unwrap_err().contains("请先停止策略"));
+        assert_eq!(trader.auto_account_revision().await, Some(revision));
+        assert!(trader.store.rule().unwrap().continuation.auto_trade);
+        assert!(Settings::load(&path).enabled());
+
+        rule.enabled = false;
+        trader.save_automatic_rule(rule, revision).await.unwrap();
+        trader.change_account(logout()).await.unwrap();
         assert!(!trader.store.rule().unwrap().continuation.auto_trade);
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["mode"], "off");
         assert!(saved.get("apiKey").is_none() && saved.get("secret").is_none());
         assert!(!Settings::load(&path).enabled());
+        {
+            let account = other_instance.account.read().await;
+            assert!(other_instance.order_exchange(&account, account.revision).err().unwrap().contains("账号设置已更新"));
+        }
+        other_instance.refresh_saved_account().await;
+        assert_eq!(other_instance.auto_account_revision().await, None);
+        drop(other_instance);
         drop(trader);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(database).unwrap();

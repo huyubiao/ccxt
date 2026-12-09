@@ -14,10 +14,11 @@ export default function BinanceSettings({ availability, status, error, onChange 
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<{ error: boolean; text: string } | null>(null);
   const enabled = status?.enabled === true;
+  const logoutBlocked = status?.logoutBlockedByStrategy === true;
   const canChange = availability === "local" && status !== null && !pending;
 
   async function change(request: TradingAccountRequest) {
-    if (!canChange) return;
+    if (!canChange || (request.action === "logout" && logoutBlocked)) return;
     setPending(true);
     setResult(null);
     try {
@@ -50,10 +51,11 @@ export default function BinanceSettings({ availability, status, error, onChange 
         {error && <p role="alert">{error}</p>}
         {status && (enabled ? (
           <div className={styles.monitorForm}>
-            <button type="button" disabled={!canChange}
+            <button type="button" disabled={!canChange || logoutBlocked}
               onClick={() => void change({ action: "logout", accountRevision: status.accountRevision })}>
               {pending ? "正在登出…" : "登出"}
             </button>
+            {logoutBlocked && <p>策略正在运行，请先停止策略再登出。</p>}
           </div>
         ) : (
           <form className={`${styles.monitorForm} ${styles.notificationForm}`} onSubmit={login} autoComplete="off">

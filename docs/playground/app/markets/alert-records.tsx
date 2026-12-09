@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { SPIKE_RECORD_LIMIT, spikeStatusLabels, type AlertHistoryRow } from "@/lib/alert-history";
 import { apiUrl } from "@/lib/basePath";
-import type { BreakoutObservation, ContinuationResult } from "@/lib/background-monitor-types";
-import { formatAlertTurnover, formatMarketAmount, formatMarketPriceRange, marketNumberFormatter } from "@/lib/market-number";
+import type { ContinuationResult, OpeningOrder } from "@/lib/background-monitor-types";
+import { formatMarketAmount, formatMarketPriceRange, marketNumberFormatter } from "@/lib/market-number";
 import { alertDayStart, spikeKey, type SpikeIdentity } from "@/lib/price-alerts";
+import { formatTradingError } from "@/lib/trading-error";
 import type { Trade } from "@/lib/trading-types";
 import { useRecordSelection } from "./use-record-selection";
 import { useRememberedDetails } from "./use-remembered-details";
@@ -17,52 +18,28 @@ const formatScorePercent = new Intl.NumberFormat("zh-CN", { maximumFractionDigit
 const continuationLabels: Record<ContinuationResult["status"], string> = {
   pending: "待评分", submitting: "正在下单", ordered: "已开仓", "below-score": "未达下单分数",
   disabled: "已达标，自动下单关闭", "no-account": "已达标，未连接交易账号", unavailable: "历史行情不足或获取失败",
-  "observation-unavailable": "突破观察不可用，跳过下单", "breakout-lost": "突破失守，跳过下单",
+  "observation-unavailable": "历史评分未完成", "breakout-lost": "突破失守，跳过下单",
   "queue-skipped": "评分队列已满", interrupted: "评估已中断或过期", unknown: "下单结果待核对", failed: "自动下单失败",
-  "timed-out": "开仓超时",
-  "flow-unavailable": "告警区间成交不可用，跳过下单", evaluated: "升级已评估",
+  "timed-out": "开仓超时", "score-timed-out": "评分超时",
+  "flow-unavailable": "告警区间成交分析未完成", evaluated: "评分完成",
+  "add-skipped": "已跳过补仓", "add-unfilled": "补仓未成交",
+};
+const openingLabels: Record<OpeningOrder["status"], string> = {
+  pending: "IOC 待提交", submitting: "IOC 提交中", ordered: "IOC 已成交", unfilled: "IOC 未成交",
+  "no-account": "未连接交易账号", "timed-out": "IOC 开仓超时", unknown: "IOC 结果待核对",
+  interrupted: "IOC 已中断", failed: "IOC 下单失败",
 };
 const sideLabels = { long: "多头", short: "空头" };
 const marketStateLabels = { sideways: "异动前横盘", uptrend: "异动前上升趋势" };
-const observationLabels = {
-  pending: "等待观察", "queue-skipped": "观察队列已满", "no-trades": "观察窗口内无成交",
-  unavailable: "成交数据不可用", interrupted: "观察已中断",
-};
-const breakoutLabels = {
-  held: "突破后站稳", recovered: "回吐后收复", retained: "回吐未失守",
-  half: "回吐一半", endangered: "回吐即将失守", lost: "失守",
-};
-
 const protectionFailurePrefix = "自动保护单设置失败：";
-const binanceFailureReasons: Record<string, string> = {
-  "-2015": "币安拒绝了 API 密钥、IP 地址或交易权限",
-  "-2018": "账户余额不足",
-  "-2019": "可用保证金不足",
-  "-2021": "提交时已经满足订单的触发条件，币安拒绝挂单",
-  "-2022": "币安拒绝了只减仓订单，可能与现有挂单冲突",
-  "-4131": "对手方最优价超出币安允许的价格范围，市价单被拒",
-  "-4142": "提交时已经满足订单的触发条件，币安拒绝挂单",
-  "-4164": "订单金额低于币安要求的最小名义价值",
-};
-
-function failureReason(error: string, protection = false) {
-  const separator = error.lastIndexOf("：");
-  const detail = error.slice(separator + 1).trim();
-  const match = detail.match(/(?:[（(](-\d+)[）)]|^(-\d+))$/);
-  const code = match?.[1] ?? match?.[2];
-  if (!code) return error;
-  const reason = protection && (code === "-2021" || code === "-4142")
-    ? "提交时标记价已满足触发条件，币安拒绝挂单"
-    : binanceFailureReasons[code] ?? (match?.[2] ? `币安返回错误码 ${code}，具体原因待核对` : undefined);
-  return reason ? error.slice(0, separator + 1) + reason : error;
-}
 
 function continuationFailure(row: AlertHistoryRow, trades: readonly Trade[]) {
   const result = row.continuation;
-  const error = result?.error?.trim();
-  if (!result || !error) return;
+  if (!result) return;
   const label = continuationLabels[result.status];
-  if (!error.startsWith(protectionFailurePrefix)) return { label, reason: failureReason(error) };
+  const error = result.error?.trim();
+  if (!error) return;
+  if (!error.startsWith(protectionFailurePrefix)) return { label, reason: formatTradingError(error) };
 
   const raw = error.slice(protectionFailurePrefix.length);
   // Older alerts have a round ID but did not save the failed order's kind or price.
@@ -83,98 +60,164 @@ function continuationFailure(row: AlertHistoryRow, trades: readonly Trade[]) {
     const followUp = closed
       ? `已市价平仓${trade.exitPrice == null ? "" : `，成交均价 ${formatPrice(trade.exitPrice)}`}`
       : trade.status === "closing" ? "市价平仓处理中" : undefined;
-    const retries = lastError && `市价平仓有 ${rejected.length} 次被拒，最近一次原因是${failureReason(lastError)}`;
-    return { label: `开仓已成交 · ${name}挂单失败`, reason: price + failureReason(order.error, true), followUp, retries };
+    const retries = lastError && `市价平仓有 ${rejected.length} 次被拒，最近一次原因是${formatTradingError(lastError, { mode: trade.mode })}`;
+    return { label: `开仓已成交 · ${name}挂单失败`, reason: price + formatTradingError(order.error, { protection: true }), followUp, retries };
   }
-  return { label: "自动保护单设置失败", reason: failureReason(raw, true) };
+  return { label: "自动保护单设置失败", reason: formatTradingError(raw, { protection: true }) };
 }
 
-function BreakoutDetails({ observation }: { observation: BreakoutObservation }) {
-  if (observation.status !== "ready") return <div>突破后走势 · {observationLabels[observation.status]}</div>;
-  const { windowSeconds, buyUsdt, sellUsdt, netPercent, position, targetPrice, lastPrice, lastTradeTime } = observation;
-  const buyShare = (100 + netPercent) / 2;
-  return <>
-    <div title={`主动买入 ${formatMarketAmount(buyUsdt)} USDT，主动卖出 ${formatMarketAmount(sellUsdt)} USDT`}>
-      触发后 {windowSeconds} 秒主动成交 · 买入 {formatScorePercent.format(buyShare)}% · 卖出 {formatScorePercent.format((100 - netPercent) / 2)}%
-    </div>
-    <div title={`窗口内最后一笔成交时间 ${formatTime.format(lastTradeTime)}`}>
-      突破后走势 · {breakoutLabels[position]}（门槛价 {formatPrice(targetPrice)}，最后成交价 {formatPrice(lastPrice)}）
-    </div>
-    {observation.referencePrice !== undefined && <div>参考价 {formatPrice(observation.referencePrice)}
-      {observation.worstPrice !== undefined && `，5 秒内最不利成交价 ${formatPrice(observation.worstPrice)}`}</div>}
-  </>;
+function ScoreMetric({ label, children }: { label: string; children: ReactNode }) {
+  return <div><dt>{label}</dt><dd>{children}</dd></div>;
 }
 
-function ContinuationCell({ row, trades }: { row: AlertHistoryRow; trades: readonly Trade[] }) {
-  const { continuation: result, breakoutObservation: observation } = row;
+function ScoreGroup({ title, points, children }: { title: string; points?: string; children?: ReactNode }) {
+  return <section className={styles.alertScoreGroup}>
+    <header><h4>{title}</h4>{points && <strong>{points}</strong>}</header>
+    {children && <dl className={styles.alertScoreMetrics}>{children}</dl>}
+  </section>;
+}
+
+type Score = NonNullable<ContinuationResult["score"]>;
+
+function PreAlertScore({ score, usesFirstAlert }: { score: Score; usesFirstAlert: boolean }) {
+  const { marketState, pricePoints, quietness, rangePercent } = score;
+  if (score.priceMaxPoints === undefined && marketState === undefined && quietness === undefined) return <ScoreGroup title="历史振幅" points={`${pricePoints}/10`}>
+    <ScoreMetric label="振幅">{rangePercent === null ? "历史数据不足" : `${formatScorePercent.format(rangePercent)}%`}</ScoreMetric>
+  </ScoreGroup>;
+
+  if (score.priceMaxPoints === 100) return <ScoreGroup title="异动前长线走势" points={`${pricePoints}/${score.priceMaxPoints}`}>
+    {usesFirstAlert && <ScoreMetric label="数据来源">沿用本轮首报</ScoreMetric>}
+    {marketState ? <>
+      <ScoreMetric label="K 线">{marketState.candleCount} 根小时线</ScoreMetric>
+      <ScoreMetric label="首报取数区间">{formatTime.format(marketState.start)} 至 {formatTime.format(marketState.end)}</ScoreMetric>
+      <ScoreMetric label="异动前横盘">振幅 {formatScorePercent.format(marketState.rangePercent)}%，首报上涨幅度 {formatScorePercent.format(marketState.baselinePercent)}%</ScoreMetric>
+    </> : <ScoreMetric label="历史行情">首报历史数据不足或获取失败，计 0 分</ScoreMetric>}
+  </ScoreGroup>;
+
+  if (marketState !== undefined) return <ScoreGroup title="异动前长线走势" points={`${pricePoints}/35`}>
+    {usesFirstAlert && <ScoreMetric label="数据来源">沿用本轮首报</ScoreMetric>}
+    {marketState?.kind !== undefined ? <>
+      <ScoreMetric label="判定结果">{marketState.points > 0 ? marketStateLabels[marketState.kind] : "未达到走势评分门槛"}</ScoreMetric>
+      <ScoreMetric label="K 线">{marketState.candleCount === undefined ? "1 分钟线（历史评分）" : `${marketState.candleCount} 根小时线`}</ScoreMetric>
+      <ScoreMetric label="首报取数区间">{formatTime.format(marketState.start)} 至 {formatTime.format(marketState.end)}</ScoreMetric>
+      <ScoreMetric label="异动前横盘">{marketState.sidewaysPoints}/35（振幅 {formatScorePercent.format(marketState.rangePercent)}%，基准 {formatScorePercent.format(marketState.baselinePercent)}%）</ScoreMetric>
+      <ScoreMetric label="异动前上升趋势">{marketState.trendPoints}/35（{marketState.candleCount === undefined ? "收盘涨幅" : "触发价涨幅"} {formatScorePercent.format(marketState.trendPercent)}%，最高涨幅 {formatScorePercent.format(marketState.peakPercent)}%）</ScoreMetric>
+    </> : <ScoreMetric label="历史行情">首报历史数据不足或获取失败，计 0 分</ScoreMetric>}
+  </ScoreGroup>;
+
+  return <ScoreGroup title="异动前横盘平静度" points={`${pricePoints}/30`}>
+    <ScoreMetric label="数据来源">沿用本轮首报</ScoreMetric>
+    {quietness ? <>
+      <ScoreMetric label="首报前回看区间">{formatTime.format(quietness.start)} 至 {formatTime.format(quietness.end)}</ScoreMetric>
+      <ScoreMetric label="整体振幅">{formatScorePercent.format(quietness.rangePercent)}% · {quietness.rangePoints}/10</ScoreMetric>
+      <ScoreMetric label="前后平均价偏移">{formatScorePercent.format(quietness.driftPercent)}% · {quietness.driftPoints}/10</ScoreMetric>
+      <ScoreMetric label="最大单根振幅">{formatScorePercent.format(quietness.maxCandlePercent)}% · {quietness.candlePoints}/10</ScoreMetric>
+    </> : <ScoreMetric label="历史行情">首报历史数据不足或获取失败，平静度计 0 分</ScoreMetric>}
+  </ScoreGroup>;
+}
+
+function ScoreBreakdown({ score, usesFirstAlert }: { score: Score; usesFirstAlert: boolean }) {
+  if (score.liquidationPoints === undefined) return <PreAlertScore score={score} usesFirstAlert={usesFirstAlert} />;
+
+  return <div className={styles.alertScoreGroups}>
+    <ScoreGroup title="涨跌幅" points={`${score.pricePoints}/60`}>
+      {score.rangePercent !== null && <ScoreMetric label="振幅">{formatScorePercent.format(score.rangePercent)}%</ScoreMetric>}
+    </ScoreGroup>
+    <ScoreGroup title="强平" points={`${score.liquidationPoints}/10`}>
+      {score.nearSharePercent === null ? <ScoreMetric label="估算数据">缺少估算</ScoreMetric> : <>
+        <ScoreMetric label="多空分布">{score.dominantSide ? `${sideLabels[score.dominantSide]}占优` : "多空持平"}</ScoreMetric>
+        <ScoreMetric label="同向近价占比">{formatScorePercent.format(score.nearSharePercent)}%</ScoreMetric>
+      </>}
+    </ScoreGroup>
+  </div>;
+}function continuationLabel(result?: ContinuationResult) {
+  if (!result) return "走势观察";
+  return result.addition && result.status === "ordered" ? "已补仓" : continuationLabels[result.status];
+}
+
+function ContinuationCell({ row, trades, onOpen }: { row: AlertHistoryRow; trades: readonly Trade[]; onOpen: () => void }) {
+  const { continuation: result, openingOrder } = row;
   const failure = continuationFailure(row, trades);
-  const label = failure?.label ?? (result?.addition && result.status === "ordered"
-    ? "已补仓" : result ? continuationLabels[result.status] : "走势观察");
+  const label = failure?.label ?? continuationLabel(result);
+  const { score, side } = result ?? {};
+  if (!score && !failure && !row.protectionError && !result?.protectionError && !openingOrder) return result ? label : "—";
+  return <div className={styles.alertContinuation}>
+    <button type="button" className={styles.alertScoreButton} aria-haspopup="dialog" title="查看评分详情" onClick={onOpen}>
+      <span>{score && <><strong>{score.total} 分</strong> · {side === "long" ? "做多" : "做空"} · </>}{label}</span>
+    </button>
+    {openingOrder && <span>{openingOrderDetails(row, trades)?.label}</span>}
+    {failure && <span className={styles.alertFailureReason}>{failure.reason}</span>}
+  </div>;
+}
+
+function openingOrderDetails(row: AlertHistoryRow, trades: readonly Trade[]) {
+  const order = row.openingOrder;
+  if (!order) return;
+  const trade = trades.find((trade) => trade.strategy.id === "market-spike" && trade.symbol === row.symbol &&
+    (order.tradeId ? trade.id === order.tradeId : row.roundId && trade.roundId === row.roundId));
+  const entry = trade?.orders.find(({ kind }) => kind === "entry");
+  const fill = entry?.execution;
+  let label = openingLabels[order.status];
+  if (entry?.status === "canceled") label = openingLabels.unfilled;
+  if (trade?.status === "failed" && !fill && entry?.status !== "canceled") label = openingLabels.failed;
+  if (entry && fill) label = fill.filled < entry.amount - entry.amount * 1e-8 ? "IOC 部分成交" : openingLabels.ordered;
+  const error = trade?.error ?? order.error ?? entry?.error;
+  const reason = error ? formatTradingError(error, { mode: trade?.mode }) : undefined;
+  return { label, fill, entry, reason, rawError: reason !== error ? error : undefined };
+}
+
+export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trades: readonly Trade[] }) {
+  const { continuation: result, openingOrder } = row;
+  const failure = continuationFailure(row, trades);
   const { score, side, target, plannedNotional, error, addition } = result ?? {};
   const protectionError = row.protectionError ?? result?.protectionError;
-  const flowMaxPoints = (score && "breakoutPoints" in score ? score.flow?.maxPoints : undefined) ?? 35;
-  const marketState = score?.marketState;
-  if (!score && !observation && !failure && !protectionError) return result ? label : "—";
-  return <details className={styles.alertContinuation}>
-    <summary>{score && `${score.total} 分 · ${side === "long" ? "做多" : "做空"} · `}{label}
-      {failure && <span className={styles.alertFailureReason}>{failure.reason}</span>}
-    </summary>
-    {failure?.followUp && <div>{failure.followUp}</div>}
-    {failure?.retries && <div>{failure.retries}</div>}
-    {plannedNotional != null && <div>{addition ? "补仓" : "首报"}计划投入 {formatMarketAmount(plannedNotional)} USDT</div>}
-    {protectionError && <div>更新旧仓止损失败 · {protectionError}</div>}
-    {error && error !== failure?.reason && <div>原始错误 · {error}</div>}
-    {observation && <BreakoutDetails observation={observation} />}
-    {score && ("breakoutPoints" in score ? <>
-      <div>告警后走势评估 {score.breakoutPoints}/35</div>
-      <div>{score.flow ? "同向主动成交 + 订单簿深度" : "同向主动成交"} {score.flowPoints}/{flowMaxPoints}</div>
-      {score.flow && <>
-        <div>完整告警区间 {formatTime.format(score.flow.start)} 至 {formatTime.format(score.flow.end)}</div>
-        <div>同向主动{side === "long" ? "买入" : "卖出"} {formatScorePercent.format(score.flow.alignedPercent)}% · {score.flow.activePoints} 分
-          （主动买入 {formatMarketAmount(score.flow.buyUsdt)} USDT，主动卖出 {formatMarketAmount(score.flow.sellUsdt)} USDT）</div>
-        <div>订单簿深度补充 {score.flow.depthPoints}/{score.flow.depthMaxPoints ?? 20}{score.flow.depth && score.flow.depthPercent !== null
-          ? `（${side === "long" ? "买" : "卖"}挂单占比 ${formatScorePercent.format(score.flow.depthPercent)}%）`
-          : "（快照不可用，补充分数为 0）"}</div>
-        {score.flow.depth && <div>盘口快照 {formatTime.format(score.flow.depth.time)} · 买盘 {score.flow.depth.bidLevels} 档 {formatMarketAmount(score.flow.depth.bidUsdt)} USDT
-          · 卖盘 {score.flow.depth.askLevels} 档 {formatMarketAmount(score.flow.depth.askUsdt)} USDT</div>}
-        <div>两项合计封顶 {flowMaxPoints} 分</div>
-      </>}
-      {score.turnoverBonus ? <>
-        <div>告警成交额额外加分 +{score.turnoverPoints}/20（{score.turnoverBonus.first ? "首报成交额倍数" : "本次区间成交额 / 上次告警成交额"}
-          {score.turnoverBonus.multiple === null ? "不可用" : ` ${formatScorePercent.format(score.turnoverBonus.multiple)} 倍`}）</div>
-        {score.turnoverBonus.currentTurnover != null && <div>本次成交额 {formatMarketAmount(score.turnoverBonus.currentTurnover)} USDT
-          · {score.turnoverBonus.first ? "基准成交额" : "上次告警成交额"} {score.turnoverBonus.previousTurnover == null
-            ? "不可用" : `${formatMarketAmount(score.turnoverBonus.previousTurnover)} USDT`}</div>}
-        {marketState !== undefined ? <>
-          <div>异动前行情状态 {score.pricePoints}/35{marketState && ` · ${marketStateLabels[marketState.kind]}`}
-            {row.observationMinutes !== undefined && " · 沿用本轮首报"}</div>
-          {marketState ? <>
-            <div>首报前回看区间 {formatTime.format(marketState.start)} 至 {formatTime.format(marketState.end)}</div>
-            <div>异动前横盘 {marketState.sidewaysPoints}/35（振幅 {formatScorePercent.format(marketState.rangePercent)}%，基准 {formatScorePercent.format(marketState.baselinePercent)}%）</div>
-            <div>异动前上升趋势 {marketState.trendPoints}/35（收盘涨幅 {formatScorePercent.format(marketState.trendPercent)}%，最高涨幅 {formatScorePercent.format(marketState.peakPercent)}%）</div>
-          </> : <div>首报历史数据不足或获取失败，计 0 分</div>}
-        </> : <>
-          <div>异动前横盘平静度 {score.pricePoints}/30 · 沿用本轮首报</div>
-          {score.quietness ? <>
-            <div>首报前回看区间 {formatTime.format(score.quietness.start)} 至 {formatTime.format(score.quietness.end)}</div>
-            <div>整体振幅 {formatScorePercent.format(score.quietness.rangePercent)}% · {score.quietness.rangePoints}/10</div>
-            <div>前后平均价偏移 {formatScorePercent.format(score.quietness.driftPercent)}% · {score.quietness.driftPoints}/10</div>
-            <div>最大单根振幅 {formatScorePercent.format(score.quietness.maxCandlePercent)}% · {score.quietness.candlePoints}/10</div>
-          </> : <div>首报历史数据不足或获取失败，平静度计 0 分</div>}
-        </>}
-      </> : <>
-        <div>成交额 {score.turnoverPoints}/20</div>
-        <div>历史振幅 {score.pricePoints}/10{score.rangePercent === null ? "（历史数据不足）" : `（${formatScorePercent.format(score.rangePercent)}%）`}</div>
-      </>}
-      <div><a href="#coin-research">在币种深度调研查看强平估算</a></div>
-    </> : <>
-      <div>涨跌幅 {score.pricePoints}/60{score.rangePercent !== null && `（振幅 ${formatScorePercent.format(score.rangePercent)}%）`}</div>
-      <div>成交额 {score.turnoverPoints}/30</div>
-      <div>强平 {score.liquidationPoints}/10{score.nearSharePercent === null ? "（缺少估算）" :
-        `（${score.dominantSide ? `${sideLabels[score.dominantSide]}占优` : "多空持平"}，同向近价占比 ${formatScorePercent.format(score.nearSharePercent)}%）`}</div>
-    </>)}
-    {score && target != null && <div>下单门槛 {target} 分</div>}
-  </details>;
+  const protectionReason = protectionError ? formatTradingError(protectionError, { protection: true }) : undefined;
+  const rawError = error && error !== failure?.reason ? error : undefined;
+  const opening = openingOrderDetails(row, trades);
+  return <div className={styles.alertScoreBody}>
+    <dl className={styles.alertScoreOverview}>
+      {score && <ScoreMetric label="总分"><strong>{score.total} 分</strong></ScoreMetric>}
+      {score && target != null && <ScoreMetric label="下单门槛">{target} 分</ScoreMetric>}
+      {(score || side) && <ScoreMetric label="方向">{side === "long" ? "做多" : "做空"}</ScoreMetric>}
+      <ScoreMetric label="结果">{failure?.label ?? continuationLabel(result)}</ScoreMetric>
+    </dl>
+    {failure && <div className={styles.alertScoreFailure}>{failure.reason}</div>}
+    {score && <ScoreBreakdown score={score} usesFirstAlert={row.observationMinutes !== undefined} />}
+    {openingOrder && opening && <ScoreGroup title="首报 IOC 开仓">
+      <ScoreMetric label="结果">{opening.label}</ScoreMetric>
+      {openingOrder.plannedNotional != null && <ScoreMetric label="首投金额">{formatMarketAmount(openingOrder.plannedNotional)} USDT</ScoreMetric>}
+      {openingOrder.limitPrice != null && <ScoreMetric label="买入限价">{formatPrice(openingOrder.limitPrice)} USDT</ScoreMetric>}
+      {opening.fill && <ScoreMetric label="实际成交">{opening.fill.filled} / {opening.entry?.amount}</ScoreMetric>}
+      {opening.reason && <ScoreMetric label="原因">{opening.reason}</ScoreMetric>}
+      {opening.rawError && <ScoreMetric label="原始错误">{opening.rawError}</ScoreMetric>}
+    </ScoreGroup>}
+    {(plannedNotional != null || protectionError || failure?.followUp || failure?.retries || rawError) &&
+      <ScoreGroup title="下单详情">
+        {plannedNotional != null && <ScoreMetric label={addition ? "补仓计划投入" : "首报计划投入"}>{formatMarketAmount(plannedNotional)} USDT</ScoreMetric>}
+        {protectionReason && <ScoreMetric label="更新旧仓止损失败">{protectionReason}</ScoreMetric>}
+        {protectionError && protectionReason !== protectionError && <ScoreMetric label="止损原始错误">{protectionError}</ScoreMetric>}
+        {failure?.followUp && <ScoreMetric label="后续处理">{failure.followUp}</ScoreMetric>}
+        {failure?.retries && <ScoreMetric label="平仓重试">{failure.retries}</ScoreMetric>}
+        {rawError && <ScoreMetric label="原始错误">{rawError}</ScoreMetric>}
+      </ScoreGroup>}
+  </div>;
+}
+
+function AlertScoreDialog({ row, trades, onClose }: { row: AlertHistoryRow; trades: readonly Trade[]; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => { dialog.current?.showModal(); }, []);
+
+  return <dialog ref={dialog} className={styles.alertScoreDialog} aria-labelledby={titleId} onClose={onClose}>
+    <header className={styles.alertScoreHeader}>
+      <div>
+        <h3 id={titleId}>评分详情</h3>
+        <div><strong>{row.symbol}</strong><time dateTime={new Date(row.time).toISOString()}>{formatTime.format(row.time)}</time></div>
+      </div>
+      <button type="button" onClick={() => dialog.current?.close()}>关闭</button>
+    </header>
+    <AlertScoreDetails row={row} trades={trades} />
+  </dialog>;
 }
 
 function dayKey({ symbol, time }: AlertHistoryRow) {
@@ -194,6 +237,9 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
     });
   const cache = useRef(new Map<string, number>());
   const [opens, setOpens] = useState<ReadonlyMap<string, number>>(new Map());
+  const [scoreRow, setScoreRow] = useState<AlertHistoryRow>();
+  const scoreKey = scoreRow && spikeKey(scoreRow);
+  const visibleScoreRow = scoreKey ? records.find((row) => spikeKey(row) === scoreKey) ?? scoreRow : undefined;
   const keys = JSON.stringify([...new Set(records.map(dayKey))].sort().reverse());
 
   useEffect(() => {
@@ -262,11 +308,11 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
             <th scope="col">参考价/触发价 (USDT)</th>
             <th scope="col" title="按北京时间当日开盘价到触发价计算">当日涨跌幅度</th>
             <th scope="col">涨跌幅 / 触发阈值</th><th scope="col">监控窗口</th>
-            <th scope="col">成交额 (USDT)</th><th scope="col">核验结果</th><th scope="col">延续评分与下单</th>
+            <th scope="col">核验结果</th><th scope="col">评分</th>
           </tr></thead>
           <tbody>
             {records.length === 0 && (
-              <tr><td colSpan={11} className={styles.emptyTableCell}><span role="status">暂无告警记录。</span></td></tr>
+              <tr><td colSpan={10} className={styles.emptyTableCell}><span role="status">暂无告警记录。</span></td></tr>
             )}
             {records.map((row) => {
               const key = spikeKey(row);
@@ -294,16 +340,14 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
                 <td><span className={row.change < 0 ? styles.sell : styles.buy}>{formatChange.format(row.change)}%</span>
                   {" / "}{formatThreshold.format(row.threshold)}%</td>
                 <td>{row.observationMinutes !== undefined ? `${row.observationMinutes} 分钟观察` : `${row.seconds} 秒`}</td>
-                <td>{formatAlertTurnover(row.volume, row.legacyMultiple) ?? formatMarketAmount(row.volume?.turnover)}</td>
-                <td title={row.requiredMultiple === null ? undefined : `成交额门槛 ${row.requiredMultiple} 倍`}>
-                  {spikeStatusLabels[row.status]}
-                </td>
-                <td><ContinuationCell row={row} trades={trades} /></td>
+                <td>{spikeStatusLabels[row.status]}</td>
+                <td><ContinuationCell row={row} trades={trades} onOpen={() => setScoreRow(row)} /></td>
               </tr>;
             })}
           </tbody>
         </table>
       </div>
+      {visibleScoreRow && <AlertScoreDialog row={visibleScoreRow} trades={trades} onClose={() => setScoreRow(undefined)} />}
     </details>
   );
 }

@@ -4,6 +4,7 @@ import { Fragment, useId, useState, type FormEvent } from "react";
 import { isTradeActive, STANDARD_TAKER_FEE_RATE, tradeExecution, tradingModeLabels, type PositionAction, type PositionRequest,
   type Trade, type TradeOrder, type TradingMode } from "@/lib/trading-types";
 import { marketNumberFormatter } from "@/lib/market-number";
+import { formatTradingError } from "@/lib/trading-error";
 import { useRecordSelection } from "./use-record-selection";
 import { useRememberedDetails } from "./use-remembered-details";
 import styles from "./markets.module.css";
@@ -30,22 +31,30 @@ function canRemoveTrade(trade: Trade) {
   return trade.status === "closed" || trade.status === "failed";
 }
 
-function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnType<typeof tradeExecution> }) {
+function unsuccessfulEntry(trade: Trade, entryPrice: number | null) {
+  if (trade.status !== "failed" || trade.entryPrice != null || entryPrice != null) return;
+  return trade.orders.some(({ kind, status }) => kind === "entry" && status === "canceled") ? "unfilled" : "failed";
+}
+
+export function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnType<typeof tradeExecution> }) {
   const { entryFee, exitFee } = execution;
+  const entryResult = unsuccessfulEntry(trade, execution.entryPrice);
+  const errorReason = trade.error ? formatTradingError(trade.error, { mode: trade.mode }) : undefined;
   return (
     <>
       <dl className={styles.tradeDetailGrid}>
         <div><dt>策略</dt><dd>{trade.strategy.name}</dd></div>
-        <div><dt>数量 / 金额 (USDT)</dt><dd>{trade.amount} / {formatPrice(trade.notional)}</dd></div>
+        <div><dt>{entryResult ? "计划数量 / 金额 (USDT)" : "数量 / 金额 (USDT)"}</dt><dd>{trade.amount} / {formatPrice(trade.notional)}</dd></div>
         {trade.lastSpikeLevel == null && <div><dt>止损 / 止盈触发价</dt><dd>{formatPrice(trade.stopLoss ?? undefined)} / {formatPrice(trade.takeProfit ?? undefined)}</dd></div>}
         {trade.pendingLimitExitPercent != null && <div><dt>自动出场</dt><dd>正在核对并挂单，后台会自动处理</dd></div>}
         <div><dt>开仓手续费 (USDT)</dt><dd>{entryFee === null ? "—" : formatFee.format(entryFee)}</dd></div>
         <div><dt>平仓手续费 (USDT)</dt><dd>{exitFee === null ? "—" : formatFee.format(exitFee)}</dd></div>
-        {isTradeActive(trade) && <div><dt>到期时间</dt><dd>{formatTime.format(trade.deadline)}</dd></div>}
-        {trade.closedAt != null && <div><dt>平仓时间</dt><dd>{formatTime.format(trade.closedAt)}</dd></div>}
+        {isTradeActive(trade) && trade.deadline != null && <div><dt>到期时间</dt><dd>{formatTime.format(trade.deadline)}</dd></div>}
+        {trade.closedAt != null && <div><dt>{entryResult === "failed" ? "失败时间" : entryResult === "unfilled" ? "结束时间" : "平仓时间"}</dt><dd>{formatTime.format(trade.closedAt)}</dd></div>}
         {trade.exitReason && <div><dt>平仓原因</dt><dd>{trade.exitReason}</dd></div>}
         {trade.note && <div><dt>备注</dt><dd>{trade.note}</dd></div>}
-        {trade.error && <div><dt>错误</dt><dd>{trade.error}</dd></div>}
+        {errorReason && <div className={styles.tradeErrorDetail}><dt>{trade.status === "failed" && entryResult !== "unfilled" ? "失败原因" : "详情"}</dt><dd>{errorReason}</dd></div>}
+        {trade.error && trade.error !== errorReason && <div className={styles.tradeErrorDetail}><dt>原始错误</dt><dd>{trade.error}</dd></div>}
       </dl>
       {trade.orders.length > 0 && (
         <div className={styles.tradeOrders}>
@@ -53,17 +62,23 @@ function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnTyp
           <ul>
             {trade.orders.map((order, index) => {
               const batch = order.spikeExit ?? (order.entryIndex == null ? undefined : trade.orders[order.entryIndex]?.spikeExit);
+              const repeatedEntryError = entryResult === "failed" && order.kind === "entry" && order.error && trade.error?.endsWith(order.error);
+              const orderError = repeatedEntryError ? undefined : order.error;
+              const orderReason = orderError && formatTradingError(orderError, {
+                mode: trade.mode, protection: order.kind === "stop-loss" || order.kind === "take-profit",
+              });
               return <li key={index}>
-              {orderLabels[order.kind]} {order.side === "buy" ? "买" : "卖"}
-              {batch && ` · ${batch.level} 级仓 · 数量 ${order.amount}`}
-              {order.triggerPrice !== null ? ` 触发价 ${formatPrice(order.triggerPrice)}` : ""}
-              {order.limitPrice != null ? ` 限价 ${formatPrice(order.limitPrice)}` : ""}
-              {order.execution ? ` 成交均价 ${formatPrice(order.execution.quote / order.execution.filled)}` : ""} · {
-                order.kind === "limit-exit" && order.status === "placed" && order.execution ? "部分成交" :
-                  order.kind === "add-entry" && order.status === "placed" ? "待核对" : orderStatusLabels[order.status]}
-              {order.exchangeId && <> · 订单号 {order.exchangeId}</>}
-              {order.error && <> · {order.error}</>}
-            </li>;
+                {orderLabels[order.kind]} {order.side === "buy" ? "买" : "卖"}
+                {batch && ` · ${batch.level} 级仓 · 数量 ${order.amount}`}
+                {order.triggerPrice !== null ? ` 触发价 ${formatPrice(order.triggerPrice)}` : ""}
+                {order.limitPrice != null ? ` 限价 ${formatPrice(order.limitPrice)}` : ""}
+                {order.execution ? ` 成交均价 ${formatPrice(order.execution.quote / order.execution.filled)}` : ""} · {
+                  order.kind === "limit-exit" && order.status === "placed" && order.execution ? "部分成交" :
+                    order.kind === "add-entry" && order.status === "placed" ? "待核对" : orderStatusLabels[order.status]}
+                {order.exchangeId && <> · 订单号 {order.exchangeId}</>}
+                {orderReason && <> · {orderReason}</>}
+                {orderError && orderError !== orderReason && <small className={styles.tradeOrderRawError}>原始错误 {orderError}</small>}
+              </li>;
             })}
           </ul>
         </div>
@@ -135,7 +150,7 @@ export function PositionControls({ trade, disabled, onManage }: {
         placeholder={trade.takeProfit?.toString()} /></label>
       <button type="submit" disabled={disabled}>设置止损止盈</button>
     </form>
-    <small>限价单针对当前剩余仓位。持仓到期时，系统撤销未完成的限价单并市价平仓。</small>
+    <small>限价单针对当前剩余仓位。{trade.deadline != null && "持仓到期时，系统撤销未完成的限价单并市价平仓。"}</small>
     <small>止损和止盈按标记价触发，平掉对应方向的剩余仓位。只填写要修改的触发价，单位为 USDT。</small>
     {feedback && <div role={feedback.error ? "alert" : "status"}>{feedback.text}</div>}
   </section>;
@@ -270,6 +285,7 @@ export default function TradeRecords({ trades, activeMode, accountRevision, canD
               {visible.map((trade) => {
                 const execution = tradeExecution(trade);
                 const { entryPrice, exitPrice, entryFee, exitFee, netPnl } = execution;
+                const entryResult = unsuccessfulEntry(trade, entryPrice);
                 const fee = entryFee === null && exitFee === null ? null : (entryFee ?? 0) + (exitFee ?? 0);
                 const canRemove = canRemoveTrade(trade);
                 const isExpanded = expanded === trade.id;
@@ -291,7 +307,7 @@ export default function TradeRecords({ trades, activeMode, accountRevision, canD
                       </div>
                     </th>
                     <td><span className={styles.tradeStatus} data-status={isTradeActive(trade) ? "active" : trade.status}>
-                      {statusLabels[trade.status]}</span></td>
+                      {entryResult === "failed" ? "开仓失败" : entryResult === "unfilled" ? "未成交" : statusLabels[trade.status]}</span></td>
                     <td className={styles.tradeNumeric}>
                       <strong className={netPnl === null || netPnl === 0 ? undefined : netPnl > 0 ? styles.buy : styles.sell}>
                         {netPnl === null ? "—" : formatPnl.format(netPnl)}

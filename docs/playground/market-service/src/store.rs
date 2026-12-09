@@ -6,13 +6,16 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
+use crate::notifications::{trade_notifications, TradeNotification};
 use crate::now_ms;
 use crate::strategy::{Rule, MARKET_SPIKE_ID as STRATEGY, MARKET_SPIKE_NAME};
+use crate::trading::Trade;
 
 const ACTIVE: &str = "json_extract(watch, '$.status') IN ('starting', 'watching')";
 const VISIBLE: &str = "json_extract(watch, '$.deleted') IS NULL";
 const LEASE_MS: i64 = 15_000;
 const RETENTION_MS: i64 = 30 * 86_400_000;
+pub(crate) const ALERT_HISTORY_LIMIT: i64 = 1_000;
 const TRADE_OPERATION_MS: i64 = 60_000;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -63,7 +66,7 @@ impl Drop for TradeOperation {
 
 pub struct Delivery {
     pub id: String,
-    pub event: Value,
+    pub event: TradeNotification,
     pub attempts: i64,
 }
 
@@ -117,12 +120,13 @@ impl Store {
                     FROM auto_order_watch AS old, json_each(old.watch, '$.sources') AS source;")?;
             }
         }
+        tx.execute("UPDATE monitor_alert SET delivery='disabled' WHERE delivery IN ('queued','sending')", [])?;
         tx.commit()?;
         Ok(Self(Mutex::new(db), path.to_owned()))
     }
 
-    pub fn trading_account_path(&self) -> PathBuf {
-        self.1.with_extension("binance-account.json")
+    pub fn trading_account_path(&self) -> Option<PathBuf> {
+        (self.1 != Path::new(":memory:")).then(|| self.1.with_extension("binance-account.json"))
     }
 
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -136,8 +140,13 @@ impl Store {
     }
 
     pub fn save_rule(&self, rule: Rule) -> Result<()> {
+        self.save_rule_guarded(rule, || Ok(()))
+    }
+
+    pub(crate) fn save_rule_guarded(&self, rule: Rule, validate: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate()?;
         if read_rule(&tx)? != Some(rule) {
             Self::interrupt_pending_evaluations(&tx)?;
         }
@@ -154,21 +163,49 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn save_trading_account(
+        &self, config: &impl serde::Serialize, logout: bool, validate: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if logout && read_rule(&tx)?.is_some_and(|rule| rule.enabled) {
+            return Err("策略正在运行，请先停止策略再登出币安账号。".into());
+        }
+        if !Self::read_active_trades(&tx)?.is_empty() {
+            return Err("还有进行中的策略交易，结束后才能登录或登出币安账号。".into());
+        }
+        validate()?;
+        Self::disable_auto_trade_in(&tx).map_err(|_| "无法关闭旧账号的自动下单设置。")?;
+        if let Some(path) = self.trading_account_path() {
+            write_private_json(&path, config).map_err(|_| "无法保存币安账号设置。")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn disable_auto_trade(&self) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE monitor_rule SET value = json_set(value, '$.continuation.autoTrade', json('false'))
+        Self::disable_auto_trade_in(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn disable_auto_trade_in(db: &Connection) -> Result<()> {
+        let changed = db.execute("UPDATE monitor_rule SET value = json_set(value, '$.continuation.autoTrade', json('false'))
             WHERE key = 1 AND json_extract(value, '$.continuation.autoTrade') = 1", [])?;
         if changed > 0 {
-            Self::interrupt_pending_evaluations(&tx)?;
+            Self::interrupt_pending_evaluations(db)?;
         }
-        tx.commit()?;
         Ok(())
     }
 
     fn interrupt_pending_evaluations(db: &Connection) -> Result<()> {
         db.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation.status', 'interrupted')
             WHERE json_extract(event, '$.continuation.status') = 'pending'", [])?;
+        db.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder.status', 'interrupted')
+            WHERE json_extract(event, '$.openingOrder.status') = 'pending'", [])?;
         Ok(())
     }
 
@@ -220,16 +257,14 @@ impl Store {
         let rule = read_rule(&db)?;
         let worker: String = db.query_row("SELECT CASE WHEN owner IS NOT NULL AND heartbeat > ? THEN state ELSE 'offline' END FROM monitor_worker WHERE key = 1", [now - LEASE_MS], |row| row.get(0))?;
         let offline = worker == "offline";
-        let records = query_json(&db, "SELECT json_object('id',id,'event',json(CASE
-             WHEN ? AND json_extract(event,'$.breakoutObservation.status') = 'pending'
-             THEN json_set(event,'$.breakoutObservation.status','interrupted') ELSE event END),'confirmedAt',confirmedAt,'delivery',delivery,
+        let records = query_json(&db, "SELECT json_object('id',id,'event',json(event),'confirmedAt',confirmedAt,'delivery',delivery,
             'attempts',attempts,'lastAttempt',lastAttempt,'lastResult',lastResult)
             FROM monitor_alert AS alert WHERE NOT EXISTS (SELECT 1 FROM monitor_deleted_spike WHERE symbol = json_extract(alert.event, '$.symbol')
                 AND time = json_extract(alert.event, '$.time') AND threshold = json_extract(alert.event, '$.threshold'))
-            ORDER BY confirmedAt DESC, id DESC LIMIT 100", [offline])?;
+            ORDER BY confirmedAt DESC, id DESC LIMIT ?", [ALERT_HISTORY_LIMIT])?;
         let spikes = query_json(&db, "SELECT json_set(event, '$.status', CASE WHEN ? AND status = 'pending' THEN 'interrupted' ELSE status END)
             FROM monitor_spike AS spike WHERE NOT EXISTS (SELECT 1 FROM monitor_deleted_spike WHERE id = spike.id)
-            ORDER BY time DESC, id DESC LIMIT 100", [offline])?;
+            ORDER BY time DESC, id DESC LIMIT ?", params![offline, ALERT_HISTORY_LIMIT])?;
         let watches = query_json(&db, &format!("SELECT CASE WHEN ? AND {ACTIVE} THEN json_set(watch,'$.status','stopped') ELSE watch END
             FROM auto_order_strategy_watch WHERE {VISIBLE} ORDER BY CASE WHEN {ACTIVE} THEN 0 ELSE 1 END, time DESC
             LIMIT max(100, (SELECT COUNT(*) FROM auto_order_strategy_watch WHERE {VISIBLE} AND {ACTIVE}))"), [offline])?;
@@ -287,25 +322,15 @@ impl Store {
         if read_rule(&tx)? != Some(rule) {
             return Ok(false);
         }
-        let now = if let Some(deadline) = event["deadlineAt"].as_i64() {
-            let current = now_ms();
-            if current >= deadline {
-                return Ok(false);
-            }
-            current
-        } else {
-            now
-        };
         let signal = json!({"strategy": {"id": STRATEGY, "name": MARKET_SPIKE_NAME}, "symbol": event["symbol"], "time": event["time"]});
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO monitor_alert (id,event,confirmedAt,delivery,nextAttempt)
-            SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM monitor_worker WHERE key=1 AND owner=?)
+            SELECT ?,?,?,'disabled',? WHERE EXISTS (SELECT 1 FROM monitor_worker WHERE key=1 AND owner=?)
             AND COALESCE((SELECT version FROM auto_order_strategy_stop WHERE strategyId=?),0)=?",
             params![
                 id,
                 event.to_string(),
                 now,
-                if rule.notify { "queued" } else { "disabled" },
                 now,
                 owner,
                 STRATEGY,
@@ -362,35 +387,17 @@ impl Store {
         value.map(|value| serde_json::from_str(&value).map_err(Into::into)).transpose()
     }
 
-    pub fn save_round_market_state(&self, round_id: &str, first_trigger_time: i64, state: &Value) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event=json_set(event,'$.marketState',json(?3))
+    pub fn save_round_market_state(
+        &self, round_id: &str, first_trigger_time: i64, state: &Value, issue: &Value,
+    ) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event=json_set(event,'$.marketState',json(?3),'$.marketStateIssue',json(?4))
             WHERE json_extract(event,'$.roundId')=?1 AND json_extract(event,'$.time')=?2
-            AND json_type(event,'$.marketState') IS NULL", params![round_id, first_trigger_time, state.to_string()])?;
+            AND json_type(event,'$.marketState') IS NULL",
+            params![round_id, first_trigger_time, state.to_string(), issue.to_string()])?;
         Ok(())
     }
 
-    pub fn save_interval_turnover(&self, round_id: &str, time: i64, total: f64) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event=json_set(event,'$.intervalTurnover',?3)
-            WHERE json_extract(event,'$.roundId')=?1 AND json_extract(event,'$.time')=?2",
-            params![round_id, time, total])?;
-        Ok(())
-    }
-
-    pub fn finish_breakout_observation(&self, id: &str, owner: &str, observation: &Value) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.breakoutObservation', json(?))
-            WHERE id = ? AND json_extract(event, '$.breakoutObservation.status') = 'pending'
-            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?)",
-            params![observation.to_string(), id, owner])?;
-        Ok(())
-    }
-
-    pub fn interrupt_breakout_observations(&self, owner: &str) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.breakoutObservation.status', 'interrupted')
-            WHERE json_extract(event, '$.breakoutObservation.status') = 'pending'
-            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?)", [owner])?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn save_spike_protection_error(&self, id: &str, owner: &str, error: &str) -> Result<()> {
         self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.protectionError', ?1)
             WHERE id = ?2 AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?3)",
@@ -399,7 +406,7 @@ impl Store {
     }
 
     pub fn allow_spike_order(
-        &self, id: &str, owner: &str, rule: Rule, now: i64, claim: Option<&Value>,
+        &self, id: &str, owner: &str, version: i64, rule: Rule, now: i64, claim: bool,
     ) -> Result<bool> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -407,22 +414,78 @@ impl Store {
             return Ok(false);
         }
         let allowed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM monitor_alert WHERE id = ?
-            AND json_extract(event, '$.continuation.status') = 'pending'
-            AND (json_extract(event, '$.deadlineAt') IS NULL OR json_extract(event, '$.deadlineAt') > ?)
-            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ? AND heartbeat > ?))",
-            params![id, now, owner, now - LEASE_MS], |row| row.get(0))?;
-        if let Some(result) = claim.filter(|_| allowed) {
-            tx.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation', json(?)) WHERE id = ?",
-                params![result.to_string(), id])?;
+            AND json_extract(event, '$.openingOrder.status') = 'pending'
+            AND json_type(event, '$.observationMinutes') IS NULL
+            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ? AND heartbeat > ?)
+            AND COALESCE((SELECT version FROM auto_order_strategy_stop WHERE strategyId = ?), 0) = ?)",
+            params![id, owner, now - LEASE_MS, STRATEGY, version], |row| row.get(0))?;
+        if allowed && claim {
+            tx.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder.status', 'submitting') WHERE id = ?", [id])?;
         }
         tx.commit()?;
         Ok(allowed)
+    }
+
+    pub fn finish_spike_opening(&self, id: &str, result: &Value) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder', json(?))
+            WHERE id = ? AND json_extract(event, '$.openingOrder.status') IN ('pending', 'submitting')",
+            params![result.to_string(), id])?;
+        Ok(())
+    }
+
+    pub fn allow_spike_increase(
+        &self, id: &str, owner: &str, version: i64, rule: Rule, now: i64, claim: bool,
+    ) -> Result<bool> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !rule.enabled || !rule.continuation.auto_trade || read_rule(&tx)? != Some(rule) {
+            return Ok(false);
+        }
+        let allowed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM monitor_alert AS first WHERE id = ?
+            AND json_extract(event, '$.continuation.status') = 'pending'
+            AND json_type(event, '$.observationMinutes') IS NULL
+            AND json_extract(event, '$.level') BETWEEN 1 AND 4
+            AND NOT EXISTS (SELECT 1 FROM monitor_alert AS later
+                WHERE json_extract(later.event, '$.roundId') = json_extract(first.event, '$.roundId')
+                AND json_extract(later.event, '$.level') > 4)
+            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ? AND heartbeat > ?)
+            AND COALESCE((SELECT version FROM auto_order_strategy_stop WHERE strategyId = ?), 0) = ?)",
+            params![id, owner, now - LEASE_MS, STRATEGY, version], |row| row.get(0))?;
+        if allowed && claim {
+            tx.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation.status', 'submitting') WHERE id = ?", [id])?;
+        }
+        tx.commit()?;
+        Ok(allowed)
+    }
+
+    pub fn interrupt_spike_openings(&self, owner: &str) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder.status',
+            CASE json_extract(event, '$.openingOrder.status') WHEN 'submitting' THEN 'unknown' ELSE 'interrupted' END)
+            WHERE json_extract(event, '$.openingOrder.status') IN ('pending', 'submitting')
+            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?)", [owner])?;
+        Ok(())
     }
 
     pub fn finish_spike_evaluation(&self, id: &str, result: &Value) -> Result<()> {
         self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation', json(?))
             WHERE id = ? AND json_extract(event, '$.continuation.status') IN ('pending', 'submitting')",
             params![result.to_string(), id])?;
+        Ok(())
+    }
+
+    pub fn save_spike_metrics(&self, id: &str, owner: &str, metrics: &Value, score: Option<&Value>) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event = CASE WHEN ?4 IS NULL
+            THEN json_set(event, '$.continuation.metrics', json(?3))
+            ELSE json_set(event, '$.continuation.metrics', json(?3), '$.continuation.score', json(?4)) END
+            WHERE id = ?1 AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?2)",
+            params![id, owner, metrics.to_string(), score.map(Value::to_string)])?;
+        Ok(())
+    }
+
+    pub fn fail_spike_evaluation(&self, id: &str, owner: &str, error: &str) -> Result<()> {
+        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.continuation.status', 'failed',
+            '$.continuation.error', ?3) WHERE id = ?1 AND json_extract(event, '$.continuation.status') = 'pending'
+            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?2)", params![id, owner, error])?;
         Ok(())
     }
 
@@ -436,13 +499,19 @@ impl Store {
     }
 
     pub fn claim_delivery(&self, now: i64) -> Result<Option<Delivery>> {
-        let db = self.db()?;
-        db.execute("UPDATE monitor_alert SET delivery='unknown',lastResult='unknown' WHERE delivery='sending' AND lastAttempt<=?", [now - 60_000])?;
-        let row = db.query_row("UPDATE monitor_alert SET delivery='sending',attempts=attempts+1,lastAttempt=?
-            WHERE id=(SELECT id FROM monitor_alert WHERE delivery='queued' AND nextAttempt<=? ORDER BY nextAttempt,confirmedAt LIMIT 1)
+        let mut db = self.db()?;
+        if !read_rule(&db)?.is_some_and(|rule| rule.notify) {
+            return Ok(None);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE trade_notification SET delivery='unknown' WHERE delivery='sending' AND lastAttempt<=?", [now - 60_000])?;
+        let row = tx.query_row("UPDATE trade_notification SET delivery='sending',attempts=attempts+1,lastAttempt=?
+            WHERE id=(SELECT id FROM trade_notification WHERE delivery='queued' AND nextAttempt<=? ORDER BY nextAttempt,rowid LIMIT 1)
+            AND EXISTS (SELECT 1 FROM monitor_rule WHERE key=1 AND json_extract(value,'$.notify')=1)
             RETURNING id,event,attempts", [now, now], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
             }).optional()?;
+        tx.commit()?;
         row.map(|(id, event, attempts)| {
             Ok(Delivery {
                 id,
@@ -453,15 +522,33 @@ impl Store {
         .transpose()
     }
 
-    pub fn finish_delivery(&self, delivery: &Delivery, status: &str, now: i64) -> Result<()> {
-        let retry = matches!(status, "failed" | "rate-limited" | "config-unavailable")
-            && delivery.attempts < 3;
-        self.db()?.execute("UPDATE monitor_alert SET delivery=?,nextAttempt=?,lastResult=? WHERE id=? AND attempts=? AND delivery='sending'",
-            params![if retry {"queued"} else {status}, now + delivery.attempts * 60_000, status, delivery.id, delivery.attempts])?;
+    pub fn finish_delivery(&self, id: &str, attempts: i64, status: &str, now: i64) -> Result<()> {
+        let retry = matches!(status, "failed" | "rate-limited" | "config-unavailable") && attempts < 3;
+        self.db()?.execute("UPDATE trade_notification SET delivery=?,nextAttempt=? WHERE id=? AND attempts=? AND delivery='sending'",
+            params![if retry {"queued"} else {status}, now + attempts * 60_000, id, attempts])?;
         Ok(())
     }
 
-    /// Inserts or replaces one trade managed by the execution engine.
+    /// Store the trade and its new notifications together, including when a fill is recovered later.
+    pub(crate) fn save_managed_trade(&self, trade: &Trade) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if trade.strategy.id == STRATEGY && read_rule(&tx)?.is_some_and(|rule| rule.notify) {
+            let previous: Option<String> = tx.query_row("SELECT data FROM trade WHERE id=?", [&trade.id], |row| row.get(0)).optional()?;
+            if let Some(previous) = previous {
+                let previous = serde_json::from_str(&previous)?;
+                for (event, due) in trade_notifications(&previous, trade, now_ms()) {
+                    tx.execute("INSERT OR IGNORE INTO trade_notification (id,event,delivery,nextAttempt) VALUES (?,?,'queued',?)",
+                        params![event.id(), serde_json::to_string(&event)?, due])?;
+                }
+            }
+        }
+        Self::write_trade(&tx, &trade.to_value())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn save_trade(&self, trade: &Value) -> Result<()> {
         Self::write_trade(&*self.db()?, trade)
     }
@@ -586,6 +673,7 @@ impl Store {
         db.execute("DELETE FROM auto_order_request WHERE time < ?", [cutoff])?;
         db.execute("DELETE FROM auto_order_signal WHERE NOT EXISTS (SELECT 1 FROM monitor_alert WHERE id=auto_order_signal.id)", [])?;
         db.execute("DELETE FROM trade_operation WHERE expiresAt <= ?", [now])?;
+        db.execute("DELETE FROM trade_notification WHERE nextAttempt < ?", [cutoff])?;
         Ok(())
     }
 }
@@ -652,19 +740,18 @@ mod tests {
     #[test]
     fn reads_legacy_rule_with_current_alert_limits() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let mut rule = Rule {
-            up: 130.0,
-            turnover_multiple: 1.25,
-            ..Rule::default()
-        };
-        store.save_rule(rule).unwrap();
+        let legacy = json!({"enabled":true,"notify":false,"up":130,"seconds":30,"turnoverMultiple":120,
+            "continuation":{"lookbackHours":24,"maxRangePercent":10,"initialNotional":25,"maxRoundNotional":20}});
+        store.db().unwrap().execute("INSERT INTO monitor_rule VALUES (1, ?)", [legacy.to_string()]).unwrap();
         let restored = store.rule().unwrap();
         assert_eq!(restored.up, 100.0);
-        assert_eq!(restored.turnover_multiple, 5.0);
+        assert_eq!(restored.continuation.lookback_hours, 24);
+        assert_eq!(restored.continuation.initial_notional, 25.0);
         assert!(restored.is_valid());
-        rule.turnover_multiple = 120.0;
-        store.save_rule(rule).unwrap();
-        assert_eq!(store.rule().unwrap().turnover_multiple, 5.0);
+        let status = store.status(1_000).unwrap();
+        assert!(status["rule"].get("turnoverMultiple").is_none());
+        assert!(status["rule"]["continuation"].get("maxRangePercent").is_none());
+        assert_eq!(status["rule"]["continuation"]["maxRoundNotional"], 25.0);
     }
 
     #[test]
@@ -682,31 +769,27 @@ mod tests {
         assert_eq!(current["observation"], json!({"minutes":15,"upPercent":3.0}));
         assert!(!old.continuation.auto_trade);
         assert_eq!(old.continuation.lookback_hours, 12);
-        assert_eq!(old.continuation.max_range_percent, 5.0);
-        assert_eq!(old.continuation.turnover_multiple, 5.0);
+        assert!(current["continuation"].get("turnoverMultiple").is_none());
         assert_eq!(old.continuation.stop_loss_percent, 1.0);
         assert_eq!(old.continuation.take_profit_percent, 1.0);
         assert_eq!(old.continuation.initial_notional, 5.0);
-        assert_eq!(old.continuation.max_round_notional, 20.0);
     }
 
     #[test]
-    fn first_round_market_state_is_immutable_and_previous_turnover_is_selected_by_time() {
+    fn first_round_market_state_is_immutable_and_upgrades_are_selected_by_time() {
         let store = Store::open_memory().unwrap();
         for (id, time, level) in [("first", 1000, 3), ("upgrade", 2000, 5), ("later", 3000, 6)] {
-            let event = json!({"roundId":"round","time":time,"level":level,"volume":{"turnover":100}});
+            let event = json!({"roundId":"round","time":time,"level":level});
             store.db().unwrap().execute(
                 "INSERT INTO monitor_alert(id,event,confirmedAt,delivery,nextAttempt) VALUES(?,?,0,'disabled',0)",
                 params![id,event.to_string()]).unwrap();
         }
         let state = json!({"points":25,"kind":"uptrend","start":0,"end":900});
-        store.save_round_market_state("round", 1000, &state).unwrap();
-        store.save_round_market_state("round", 1000, &Value::Null).unwrap();
+        store.save_round_market_state("round", 1000, &state, &Value::Null).unwrap();
+        store.save_round_market_state("round", 1000, &Value::Null, &Value::Null).unwrap();
         assert_eq!(store.round_alert("round", None).unwrap().unwrap()["marketState"], state);
-        store.save_interval_turnover("round", 2000, 222.0).unwrap();
         let previous = store.round_alert("round", Some(3000)).unwrap().unwrap();
         assert_eq!(previous["level"], 5);
-        assert_eq!(previous["intervalTurnover"], 222.0);
         assert!(previous.get("marketState").is_none());
         assert_eq!(store.round_alert("round", Some(2000)).unwrap().unwrap()["level"], 3);
         assert!(store.round_alert("round", Some(1000)).unwrap().is_none());
@@ -721,10 +804,13 @@ mod tests {
                 "INSERT INTO monitor_alert(id,event,confirmedAt,delivery,nextAttempt) VALUES(?,?,0,'disabled',0)",
                 params![id,event.to_string()]).unwrap();
         }
-        store.save_round_market_state("round", 1000, &Value::Null).unwrap();
-        store.save_round_market_state("round", 1000, &json!({"points":35})).unwrap();
-        assert_eq!(store.round_alert("round", None).unwrap().unwrap().get("marketState"), Some(&Value::Null));
-        store.save_round_market_state("other", 1000, &json!({"points":35})).unwrap();
+        let issue = json!({"reason":"incomplete-klines","details":{"expectedRows":499,"receivedRows":497}});
+        store.save_round_market_state("round", 1000, &Value::Null, &issue).unwrap();
+        store.save_round_market_state("round", 1000, &json!({"points":35}), &Value::Null).unwrap();
+        let first = store.round_alert("round", None).unwrap().unwrap();
+        assert_eq!(first.get("marketState"), Some(&Value::Null));
+        assert_eq!(first["marketStateIssue"], issue);
+        store.save_round_market_state("other", 1000, &json!({"points":35}), &Value::Null).unwrap();
         assert!(store.round_alert("other", None).unwrap().unwrap().get("marketState").is_none());
     }
 
@@ -738,7 +824,6 @@ mod tests {
         store.db().unwrap().execute("INSERT INTO monitor_rule VALUES (1, ?)", [legacy.to_string()]).unwrap();
         let rule = Rule {
             up: 6.5,
-            turnover_multiple: 3.0,
             observation: crate::strategy::ObservationRule { minutes: 22, up_percent: 3.25 },
             ..Rule::default()
         };
@@ -782,22 +867,21 @@ mod tests {
     }
 
     #[test]
-    fn late_alerts_and_late_order_claims_are_rejected() {
+    fn a_first_alert_can_claim_an_order_after_the_old_deadline() {
         let store = Store::open_memory().unwrap();
         let mut rule = Rule { enabled: true, ..Rule::default() };
         rule.continuation.auto_trade = true;
         store.save_rule(rule).unwrap();
         let now = now_ms();
         store.heartbeat("owner", "connected", now).unwrap();
-        let mut pending = json!({"symbol":"BTCUSDT","time":now,"deadlineAt":now,"continuation":{"status":"pending"}});
-        assert!(!store.confirm("late", &pending, rule, "owner", 0, now).unwrap());
-        let deadline = now + 6_000;
-        pending["deadlineAt"] = json!(deadline);
-        assert!(store.confirm("first", &pending, rule, "owner", 0, now).unwrap());
-        assert!(!store.allow_spike_order("first", "owner", rule, deadline, None).unwrap());
-        assert!(store.allow_spike_order("first", "owner", rule, deadline - 1, None).unwrap());
-        store.finish_spike_evaluation("first", &json!({"status":"timed-out"})).unwrap();
-        assert_eq!(store.status(deadline).unwrap()["records"][0]["event"]["continuation"]["status"], "timed-out");
+        let mut pending = json!({"symbol":"BTCUSDT","time":now - 9_000,
+            "openingOrder":{"status":"pending"},"continuation":{"status":"pending"}});
+        for (id, deadline) in [("current", None), ("legacy", Some(now - 1_000))] {
+            if let Some(deadline) = deadline { pending["deadlineAt"] = json!(deadline); }
+            assert!(store.confirm(id, &pending, rule, "owner", 0, now).unwrap());
+            store.finish_spike_evaluation(id, &json!({"status":"timed-out"})).unwrap();
+            assert!(store.allow_spike_order(id, "owner", 0, rule, now, true).unwrap());
+        }
     }
 
     #[test]
@@ -807,52 +891,94 @@ mod tests {
         rule.continuation.auto_trade = true;
         store.save_rule(rule).unwrap();
         store.heartbeat("owner", "connected", 5_000).unwrap();
-        let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,"change":5,"continuation":{"status":"pending"}});
+        let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,"change":5,"openingOrder":{"status":"pending"},"continuation":{"status":"pending"}});
         assert!(store.confirm("first", &pending, rule, "owner", 0, 5_000).unwrap());
-        let submitting = json!({"status":"submitting","score": {"total":80}});
-        assert!(!store.allow_spike_order("first", "other", rule, 5_000, Some(&submitting)).unwrap());
-        assert!(store.allow_spike_order("first", "owner", rule, 5_000, Some(&submitting)).unwrap());
-        assert!(!store.allow_spike_order("first", "owner", rule, 5_000, Some(&submitting)).unwrap());
+        assert!(!store.allow_spike_order("first", "other", 0, rule, 5_000, true).unwrap());
+        assert!(store.allow_spike_order("first", "owner", 0, rule, 5_000, true).unwrap());
+        assert!(!store.allow_spike_order("first", "owner", 0, rule, 5_000, true).unwrap());
         assert!(store.confirm("second", &pending, rule, "owner", 0, 5_000).unwrap());
+        let mut upgrade = pending.clone();
+        upgrade["observationMinutes"] = json!(15);
+        assert!(store.confirm("upgrade", &upgrade, rule, "owner", 0, 5_000).unwrap());
+        assert!(!store.allow_spike_order("upgrade", "owner", 0, rule, 5_000, true).unwrap());
         store.disable_auto_trade().unwrap();
         store.save_rule(rule).unwrap();
-        assert!(!store.allow_spike_order("second", "owner", rule, 5_000, Some(&submitting)).unwrap());
-        store.interrupt_spike_evaluations("owner", true).unwrap();
+        assert!(!store.allow_spike_order("second", "owner", 0, rule, 5_000, true).unwrap());
+        store.interrupt_spike_openings("owner").unwrap();
         let status = store.status(5_000).unwrap();
-        assert_eq!(status["records"][0]["event"]["continuation"]["status"], "interrupted");
-        assert_eq!(status["records"][1]["event"]["continuation"]["status"], "unknown");
+        let records = status["records"].as_array().unwrap();
+        let opening = |id| &records.iter().find(|row| row["id"] == id).unwrap()["event"]["openingOrder"];
+        assert_eq!(opening("second")["status"], "interrupted");
+        assert_eq!(opening("first")["status"], "unknown");
     }
 
     #[test]
-    fn breakout_observations_protection_errors_and_order_scores_persist_independently() {
+    fn a_scored_increase_only_claims_the_first_alert_once_and_checks_all_levels() {
+        let store = Store::open_memory().unwrap();
+        let mut rule = Rule { enabled: true, ..Rule::default() };
+        rule.continuation.auto_trade = true;
+        store.save_rule(rule).unwrap();
+        assert!(store.heartbeat("owner", "connected", 5_000).unwrap());
+        let pending = |round: &str, level, time| json!({"symbol":"BTCUSDT","roundId":round,"level":level,
+            "time":time,"continuation":{"status":"pending"}});
+        assert!(store.confirm("first", &pending("allowed", 4, 5_000), rule, "owner", 0, 5_000).unwrap());
+        assert!(store.allow_spike_increase("first", "owner", 0, rule, 5_000, false).unwrap());
+        assert!(store.allow_spike_increase("first", "owner", 0, rule, 5_000, true).unwrap());
+        assert!(!store.allow_spike_increase("first", "owner", 0, rule, 5_000, true).unwrap());
+
+        assert!(store.confirm("early", &pending("blocked", 1, 5_001), rule, "owner", 0, 5_001).unwrap());
+        let mut upgrade = pending("blocked", 5, 5_002);
+        upgrade["observationMinutes"] = json!(15);
+        assert!(store.confirm("high", &upgrade, rule, "owner", 0, 5_002).unwrap());
+        upgrade["level"] = json!(4);
+        upgrade["time"] = json!(5_003);
+        assert!(store.confirm("downgrade", &upgrade, rule, "owner", 0, 5_003).unwrap());
+        for id in ["early", "high", "downgrade"] {
+            assert!(!store.allow_spike_increase(id, "owner", 0, rule, 5_003, true).unwrap());
+        }
+    }
+
+    #[test]
+    fn protection_errors_and_alert_scores_persist_independently() {
         let store = Store::open_memory().unwrap();
         let rule = Rule { enabled: true, ..Rule::default() };
         store.save_rule(rule).unwrap();
         assert!(store.heartbeat("owner", "connected", 5_000).unwrap());
         let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,
-            "continuation":{"status":"pending"},"breakoutObservation":{"status":"pending"}});
+            "continuation":{"status":"pending"}});
         assert!(store.confirm("first", &pending, rule, "owner", 0, 5_000).unwrap());
-        let observed = json!({"status":"ready","position":"held"});
-        store.finish_breakout_observation("first", "another owner", &observed).unwrap();
-        assert_eq!(store.status(5_000).unwrap()["records"][0]["event"]["breakoutObservation"]["status"], "pending");
-        store.finish_breakout_observation("first", "owner", &observed).unwrap();
         store.save_spike_protection_error("first", "owner", "更新止损超时").unwrap();
-        let score = json!({"status":"below-score","score":{"total":30}});
+        store.save_spike_protection_error("first", "another owner", "旧后台错误").unwrap();
+        let score = json!({"status":"evaluated","score":{"total":95}});
         store.finish_spike_evaluation("first", &score).unwrap();
         let status = store.status(5_000).unwrap();
         let saved = &status["records"][0]["event"];
-        assert_eq!(saved["breakoutObservation"], observed);
         assert_eq!(saved["continuation"], score);
         assert_eq!(saved["protectionError"], "更新止损超时");
-
-        assert!(store.confirm("second", &pending, rule, "owner", 0, 5_001).unwrap());
-        store.interrupt_breakout_observations("owner").unwrap();
-        store.finish_breakout_observation("second", "owner", &observed).unwrap();
-        store.save_spike_protection_error("second", "another owner", "旧后台错误").unwrap();
-        let status = store.status(5_001).unwrap();
-        assert_eq!(status["records"][0]["event"]["breakoutObservation"]["status"], "interrupted");
-        assert!(status["records"][0]["event"]["protectionError"].is_null());
-        assert_eq!(status["records"][1]["event"]["breakoutObservation"], observed);
+    }    #[test]
+    fn evaluation_metrics_survive_an_interruption_or_failed_outcome() {
+        let store = Store::open_memory().unwrap();
+        let rule = Rule { enabled: true, ..Rule::default() };
+        store.save_rule(rule).unwrap();
+        assert!(store.heartbeat("owner", "connected", 5_000).unwrap());
+        let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,
+            "continuation":{"status":"pending"}});
+        let metrics = json!({"marketState":{"status":"ready","data":{"points":95}}});
+        for (id, outcome) in [("interrupted", "interrupted"), ("failed", "failed")] {
+            assert!(store.confirm(id, &pending, rule, "owner", 0, 5_000).unwrap());
+            store.save_spike_metrics(id, "owner", &metrics, Some(&json!({"total":65}))).unwrap();
+            if outcome == "interrupted" {
+                store.interrupt_spike_evaluations("owner", false).unwrap();
+            } else {
+                store.fail_spike_evaluation(id, "owner", "failed to read account state").unwrap();
+            }
+        }
+        let status = store.status(5_000).unwrap();
+        for row in status["records"].as_array().unwrap() {
+            assert_eq!(row["event"]["continuation"]["status"], row["id"]);
+            assert_eq!(row["event"]["continuation"]["metrics"], metrics);
+            assert_eq!(row["event"]["continuation"]["score"]["total"], 65);
+        }
     }
 
     #[test]

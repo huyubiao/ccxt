@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { apiUrl } from "@/lib/basePath";
 import type { NotificationConfigStatus, NotificationDelivery, StrategyNotificationEvent } from "@/lib/strategy-notification-events";
 
@@ -17,7 +17,7 @@ const configMessages = {
 
 const deliveryMessages: Record<DeliveryStatus, string> = {
   sent: "钉钉已接收消息。",
-  duplicate: "相同告警已提交推送。",
+  duplicate: "相同消息已提交推送。",
   paused: "钉钉推送已暂停。",
   unconfigured: "钉钉推送未配置。",
   invalid: "钉钉 Webhook 地址格式有误。",
@@ -35,13 +35,12 @@ async function deliver(event: StrategyNotificationEvent): Promise<DeliveryStatus
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(event),
-      keepalive: event.kind !== "test",
       signal: AbortSignal.timeout(15_000),
     });
     const { status } = await response.json();
     if (typeof status === "string" && Object.hasOwn(deliveryMessages, status)) return status as DeliveryStatus;
   } catch {
-    // The browser monitor continues even if the notification API is unavailable.
+    // The request can fail before the server returns a delivery status.
   }
   return "unavailable";
 }
@@ -53,8 +52,6 @@ export function useStrategyNotifications() {
   const [saveMessage, setSaveMessage] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<DeliveryStatus | null>(null);
-  const [alertResult, setAlertResult] = useState<DeliveryStatus | null>(null);
-  const latestAlert = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -82,15 +79,6 @@ export function useStrategyNotifications() {
     return () => controller.abort();
   }, []);
 
-  const notifyStrategy = useCallback((event: Exclude<StrategyNotificationEvent, { kind: "test" }>) => {
-    const sequence = ++latestAlert.current;
-    void deliver(event).then((result) => {
-      if (sequence === latestAlert.current) {
-        setAlertResult(result === "unconfigured" || result === "paused" ? null : result);
-      }
-    });
-  }, []);
-
   async function saveSettings(change: SettingsChange) {
     setSaving(true);
     setSaveMessage("");
@@ -106,8 +94,6 @@ export function useStrategyNotifications() {
         setConfig(status);
         setSaveMessage("已保存。");
         setTestResult(null);
-        latestAlert.current++;
-        setAlertResult(null);
         return true;
       }
       setSaveMessage(status === "invalid" || status === "unconfigured"
@@ -128,8 +114,7 @@ export function useStrategyNotifications() {
 
   return {
     config, configMessage: configMessages[config], canConfigure, saving, saveMessage, saveSettings,
-    notifyStrategy, testing, testNotification,
+    testing, testNotification,
     testMessage: testResult && deliveryMessages[testResult],
-    alertMessage: alertResult && deliveryMessages[alertResult],
   };
 }

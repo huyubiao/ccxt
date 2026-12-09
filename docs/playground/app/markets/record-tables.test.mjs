@@ -30,21 +30,25 @@ const hooks = registerHooks({
     return nextLoad(url, context);
   },
 });
-const { default: AlertRecords } = await import("./alert-records.tsx");
-const { default: TradeRecords, PositionControls } = await import("./trade-records.tsx");
+const { default: AlertRecords, AlertScoreDetails } = await import("./alert-records.tsx");
+const { default: TradeRecords, PositionControls, TradeDetails } = await import("./trade-records.tsx");
 const { default: BinanceSettings } = await import("./binance-settings.tsx");
 const { default: StrategyRuntimeStatus } = await import("./strategy-runtime-status.tsx");
-const { mergeAlertHistory } = await import("../../lib/alert-history.ts");
-const { parseMarketStateSettings } = await import("../../lib/background-monitor-types.ts");
+const { mergeAlertHistory, retainSpikeRecords } = await import("../../lib/alert-history.ts");
 const { tradeExecution } = await import("../../lib/trading-types.ts");
 hooks.deregister();
 
-test("market state settings default invalid or blank inputs and preserve valid bounds", () => {
-  assert.deepEqual(parseMarketStateSettings("", ""), { lookbackHours: 12, maxRangePercent: 5 });
-  assert.deepEqual(parseMarketStateSettings("2.5", "0"), { lookbackHours: 12, maxRangePercent: 0 });
-  assert.deepEqual(parseMarketStateSettings("18", "50.01"), { lookbackHours: 18, maxRangePercent: 5 });
-  assert.deepEqual(parseMarketStateSettings("4294967295", "50"), { lookbackHours: 4_294_967_295, maxRangePercent: 50 });
-});
+function renderAlertScore(row, trades = []) {
+  return renderToStaticMarkup(createElement(AlertScoreDetails, { row, trades }));
+}
+
+function assertScoreGroup(html, name, points) {
+  assert.ok(html.includes(`<h4>${name}</h4><strong>${points}</strong>`), html);
+}
+
+function assertScoreMetric(html, label, value) {
+  assert.ok(html.includes(`<dt>${label}</dt><dd>${value}</dd>`), html);
+}
 
 const runtime = {
   health: { state: "online", lastResponse: 2000 },
@@ -94,7 +98,7 @@ const emptyRecords = { records: [], canDelete: true, onDelete: async () => {} };
 const cases = [
   ["告警记录", AlertRecords, emptyRecords, [
     "全选", "交易对", "告警级别", "触发时间", "参考价/触发价 (USDT)", "当日涨跌幅度",
-    "涨跌幅 / 触发阈值", "监控窗口", "成交额 (USDT)", "核验结果", "延续评分与下单",
+    "涨跌幅 / 触发阈值", "监控窗口", "核验结果", "评分",
   ]],
   ["下单记录", TradeRecords, { trades: [], activeMode: "off", canDelete: true, onDelete: async () => {}, onClose: async () => {} }, [
     "全选", "交易对", "状态", "净盈亏 (USDT)", "实际成交均价", "手续费 (USDT)", "开仓时间", "操作",
@@ -111,6 +115,20 @@ for (const [label, Component, props, columns] of cases) {
     if (columns[0] === "全选") assert.match(html, /<input[^>]*disabled=""[^>]*>/);
   });
 }
+
+test("alert history keeps and displays the latest 1000 distinct triggers", () => {
+  const spike = { symbol: "BTCUSDT", level: 1, price: 105, previous: 100, change: 5,
+    threshold: 5, seconds: 30, requiredMultiple: 3, status: "alerted" };
+  const triggers = Array.from({ length: 1001 }, (_, index) => ({ ...spike, time: index + 1 }));
+  const retained = retainSpikeRecords(triggers);
+  const records = mergeAlertHistory(triggers.slice(0, 501), triggers.slice(500), [{ event: triggers[500] }]);
+  const expected = triggers.slice(1).reverse().map(({ time }) => time);
+  assert.deepEqual(retained.map(({ time }) => time), expected);
+  assert.deepEqual(records.map(({ time }) => time), expected);
+  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.match(html, /最近 1000 条/);
+  assert.equal((html.match(/<th scope="row">/g) ?? []).length, 1000);
+});
 
 test("alert and entry timeouts are reported separately in the alert records", () => {
   const spike = { symbol: "BTCUSDT", level: 1, time: 1, price: 105, previous: 100, change: 5, threshold: 5,
@@ -132,10 +150,14 @@ test("an upgrade can report a stop replacement error independently of scoring", 
   } }]);
   const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
   assert.match(html, /评分队列已满/);
-  assert.match(html, /更新旧仓止损失败 · 交易所未确认新止损单/);
+  assertScoreMetric(renderAlertScore(records[0]), "更新旧仓止损失败", "交易所未确认新止损单");
+  const exchangeError = "Order would immediately trigger.（-2021）";
+  const details = renderAlertScore({ ...records[0], protectionError: exchangeError });
+  assertScoreMetric(details, "更新旧仓止损失败", "提交时标记价已满足触发条件，币安拒绝挂单");
+  assertScoreMetric(details, "止损原始错误", exchangeError);
 });
 
-test("a scored alert shows the submitted direction, the three actual weights, and the breakout observation", () => {
+test("a historical alert keeps its saved total and direction", () => {
   const spike = { symbol: "BTCUSDT", level: 1, time: 1, price: 95, previous: 100, change: -5, threshold: -5,
     seconds: 30, requiredMultiple: 3, status: "alerted" };
   const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
@@ -144,13 +166,20 @@ test("a scored alert shows the submitted direction, the three actual weights, an
         rangePercent: 4.5, dominantSide: "short", nearSharePercent: 25 },
     }, breakoutObservation: { status: "ready", windowSeconds: 5, buyUsdt: 150, sellUsdt: 350, netPercent: -40,
       position: "recovered", targetPrice: 95, lastPrice: 94, lastTradeTime: 5000 } } }]);
-  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-  assert.match(html, /80 分 · 做空 · 已开仓/);
-  assert.match(html, /涨跌幅 60\/60（振幅 4.5%）/);
-  assert.match(html, /成交额 10\/30/);
-  assert.match(html, /强平 10\/10（空头占优，同向近价占比 25%）/);
-  assert.match(html, /触发后 5 秒主动成交 · 买入 30% · 卖出 70%/);
-  assert.match(html, /突破后走势 · 回吐后收复（门槛价 95，最后成交价 94）/);
+  const table = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.match(table, /aria-haspopup="dialog"[^>]*><span><strong>80 分<\/strong> · 做空 · 已开仓<\/span>/);
+  assert.doesNotMatch(table, /同向近价占比/);
+  const html = renderAlertScore(records[0]);
+  assertScoreMetric(html, "总分", "<strong>80 分</strong>");
+  assertScoreMetric(html, "下单门槛", "80 分");
+  assertScoreMetric(html, "方向", "做空");
+  assertScoreMetric(html, "结果", "已开仓");
+  assertScoreGroup(html, "涨跌幅", "60/60");
+  assertScoreMetric(html, "振幅", "4.5%");
+  assertScoreGroup(html, "强平", "10/10");
+  assertScoreMetric(html, "多空分布", "空头占优");
+  assertScoreMetric(html, "同向近价占比", "25%");
+  assert.doesNotMatch(html, /告警后走势评估|突破后走势|门槛价|最后成交价|<h4>成交额<\/h4>|主动成交/);
 });
 
 test("a historical protection failure shows the rejected order, trigger price and eventual close", () => {
@@ -170,14 +199,17 @@ test("a historical protection failure shows the rejected order, trigger price an
       { kind: "exit", status: "filled" },
     ] };
   const otherRound = { ...trade, id: "other", roundId: "earlier", exitPrice: 0.02 };
-  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records, trades: [otherRound, trade] }));
-  assert.match(html, /<summary>95 分 · 做多 · 开仓已成交 · 止盈挂单失败<span[^>]*>触发价 0\.01864，提交时标记价已满足触发条件，币安拒绝挂单<\/span><\/summary>/);
+  const html = renderAlertScore(records[0], [otherRound, trade]);
+  assertScoreMetric(html, "总分", "<strong>95 分</strong>");
+  assertScoreMetric(html, "结果", "开仓已成交 · 止盈挂单失败");
+  assert.match(html, /触发价 0\.01864，提交时标记价已满足触发条件，币安拒绝挂单/);
   assert.match(html, /已市价平仓，成交均价 0\.02479/);
   assert.match(html, /市价平仓有 4 次被拒，最近一次原因是对手方最优价超出币安允许的价格范围/);
-  assert.match(html, /原始错误 · 自动保护单设置失败：Order would immediately trigger\.（-2021）/);
+  assertScoreMetric(html, "原始错误", `自动保护单设置失败：${rejected}`);
 
-  const missingTrade = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records, trades: [otherRound] }));
-  assert.match(missingTrade, /自动保护单设置失败<span[^>]*>提交时标记价已满足触发条件/);
+  const missingTrade = renderAlertScore(records[0], [otherRound]);
+  assertScoreMetric(missingTrade, "结果", "自动保护单设置失败");
+  assert.match(missingTrade, /提交时标记价已满足触发条件/);
   assert.doesNotMatch(missingTrade, /止盈挂单失败|已市价平仓/);
 });
 
@@ -188,87 +220,87 @@ test("a saved failure stays readable without a score, observation or linked trad
     ["自动保护单设置失败：开仓已成交，止损挂单失败（触发价 104）：Order would immediately trigger.（-2021）",
       "开仓已成交，止损挂单失败（触发价 104）：提交时标记价已满足触发条件，币安拒绝挂单"],
     ["开仓失败：Margin is insufficient.（-2019）", "开仓失败：可用保证金不足"],
+    ["开仓失败：Invalid symbol.（-1121）", "开仓失败：当前下单环境不接受这个合约，模拟盘和实盘开放的合约可能不同"],
+    ["开仓失败：Invalid symbol status for opening position.（-4140）", "开仓失败：当前交易环境不允许该合约开新仓"],
+    ["Invalid symbol status for opening position.", "当前交易环境不允许该合约开新仓"],
+    ["补仓失败：Invalid symbol status.（-1122）", "补仓失败：这个合约当前的交易状态不允许下单"],
+    ["开仓结果待币安核对：RequestTimeout", "开仓结果待币安核对：币安接口未在请求时限内返回"],
     ["-2021", "提交时已经满足订单的触发条件，币安拒绝挂单"],
     ["-9999", "币安返回错误码 -9999，具体原因待核对"],
-    ["开仓失败：Symbol is not ready.（-9999）", "开仓失败：Symbol is not ready.（-9999）"],
+    ["开仓失败：Symbol is not ready.（-9999）", "开仓失败：币安返回错误码 -9999，具体原因待核对"],
   ]) {
-    const records = [{ ...spike, continuation: { status: "failed", error } }];
-    const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-    assert.ok(html.includes(`<span>${reason}</span></summary>`), html);
+    const html = renderAlertScore({ ...spike, continuation: { status: "failed", error } });
+    assert.ok(html.includes(`>${reason}<`), html);
+    if (error.includes("Invalid symbol")) assertScoreMetric(html, "原始错误", error);
   }
 });
 
-test("the new score shows all four weights and explains why a lost breakout skips entry", () => {
+test("a rejected demo IOC shows the same reason in the trade record and first-alert score", () => {
+  const exchangeError = "Invalid symbol status for opening position.（-4140）";
+  const error = `开仓失败：${exchangeError}`;
+  const reason = "开仓失败：币安模拟盘当前不允许该合约开新仓";
+  const trade = {
+    id: "trade", roundId: "SOMIUSDT:1:1796733962126", symbol: "SOMIUSDT", mode: "demo", side: "long",
+    strategy: { id: "market-spike", name: "异动上涨监控策略" }, leverage: 1, lastSpikeLevel: 1,
+    status: "failed", openedAt: 1796733965154, closedAt: 1796733965329, error,
+    amount: 121, notional: 19.8803, entryPrice: null, orders: [
+      { kind: "entry", side: "buy", status: "failed", triggerPrice: null, limitPrice: 0.1643, error: exchangeError },
+    ],
+  };
+  const row = { symbol: trade.symbol, roundId: trade.roundId, continuation: { status: "evaluated" },
+    openingOrder: { status: "failed", error, plannedNotional: 20 } };
+  const score = renderAlertScore(row, [trade]);
+  assertScoreMetric(score, "结果", "IOC 下单失败");
+  assertScoreMetric(score, "原因", reason);
+  assertScoreMetric(score, "原始错误", error);
+  assertScoreMetric(renderAlertScore(row), "原因", "开仓失败：当前交易环境不允许该合约开新仓");
+  const table = renderToStaticMarkup(createElement(TradeRecords, {
+    trades: [trade], activeMode: "demo", canDelete: true, onDelete: async () => {}, onClose: async () => {},
+  }));
+  assert.match(table, /data-status="failed">开仓失败<\/span>/);
+  const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assertScoreMetric(details, "失败原因", reason);
+  assertScoreMetric(details, "原始错误", error);
+  assertScoreMetric(details, "计划数量 / 金额 (USDT)", "121 / 19.8803");
+  assert.match(details, /<dt>失败时间<\/dt>/);
+  assert.doesNotMatch(details, /平仓时间/);
+  assert.equal(details.split(exchangeError).length, 2);
+
+  const unfilled = { ...trade, error: "IOC 限价单未成交，剩余委托已取消。",
+    orders: [{ ...trade.orders[0], status: "canceled", error: null }] };
+  const unfilledDetails = renderToStaticMarkup(createElement(TradeDetails, { trade: unfilled, execution: tradeExecution(unfilled) }));
+  assertScoreMetric(unfilledDetails, "详情", unfilled.error);
+  assert.match(unfilledDetails, /<dt>结束时间<\/dt>/);
+});
+
+test("order details explain a failed protection order after a filled entry", () => {
+  const trade = {
+    strategy: { name: "异动上涨监控策略" }, status: "closed", side: "long", mode: "live", closedAt: 5000,
+    orders: [
+      { kind: "entry", side: "buy", triggerPrice: null, status: "filled", execution: { filled: 1, quote: 100 } },
+      { kind: "stop-loss", side: "sell", triggerPrice: 99, status: "failed", error: "Order would immediately trigger.（-2021）" },
+    ],
+  };
+  const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.match(details, /<dt>平仓时间<\/dt>/);
+  assert.match(details, /止损 卖 触发价 99 · 失败 · 提交时标记价已满足触发条件，币安拒绝挂单/);
+  assert.match(details, /原始错误 Order would immediately trigger\.（-2021）/);
+});
+
+test("a historical lost breakout keeps its reason and hides retired score components", () => {
   const spike = { symbol: "BTCUSDT", level: 2, time: 1, price: 111, previous: 105, originalReference: 100, change: 5.71, threshold: 5,
     seconds: 30, requiredMultiple: 3, status: "alerted" };
   const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
       status: "breakout-lost", side: "long", target: 80,
       score: { total: 55, pricePoints: 0, turnoverPoints: 20, breakoutPoints: 0, flowPoints: 35, rangePercent: 40.54 },
     } } }]);
-  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-  assert.match(html, /55 分 · 做多 · 突破失守，跳过下单/);
-  assert.match(html, /105 \/ 111<div>原始参考价 100<\/div>/);
-  assert.match(html, /告警后走势评估 0\/35/);
-  assert.match(html, /同向主动成交 35\/35/);
-  assert.match(html, /成交额 20\/20/);
-  assert.match(html, /历史振幅 0\/10（40\.54%）/);
-  assert.doesNotMatch(html, /强平 0\/10/);
-});
-
-test("combined flow score shows its interval, notional depth and the cap used by each alert", () => {
-  const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 111, previous: 105, change: 5,
-    threshold: 3, seconds: 60, requiredMultiple: null, status: "alerted" };
-  for (const side of ["long", "short"]) {
-    const isLong = side === "long";
-    const flow = {
-      start: 1001, end: 2000, buyUsdt: isLong ? 700 : 300, sellUsdt: isLong ? 300 : 700, alignedPercent: 70,
-      activePoints: 25, depthPercent: 80, depthPoints: 25, depthMaxPoints: 25, points: 30, maxPoints: 30,
-      depth: { time: 3000, bidUsdt: isLong ? 8000 : 2000, askUsdt: isLong ? 2000 : 8000, bidLevels: 1000, askLevels: 900 },
-    };
-    const renderFlow = (evidence) => {
-      const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
-        status: "evaluated", side, target: 80,
-        score: { total: 55 + evidence.points, breakoutPoints: 35, flowPoints: evidence.points, pricePoints: 0,
-          turnoverPoints: 20, rangePercent: 40, flow: evidence },
-      } } }]);
-      return renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-    };
-    const html = renderFlow(flow);
-    assert.match(html, /同向主动成交 \+ 订单簿深度 30\/30/);
-    assert.match(html, /完整告警区间/);
-    assert.match(html, new RegExp(`同向主动${isLong ? "买入" : "卖出"} 70% · 25 分`));
-    assert.match(html, /订单簿深度补充 25\/25/);
-    assert.match(html, /买盘 1000 档/);
-    assert.match(html, /卖盘 900 档/);
-    assert.match(html, /两项合计封顶 30 分/);
-    const missing = renderFlow({ ...flow, depth: null, depthPercent: null, depthPoints: 0, points: 25 });
-    assert.match(missing, /快照不可用，补充分数为 0/);
-    const historical = renderFlow({ ...flow, maxPoints: undefined, activePoints: 30, points: 35 });
-    assert.match(historical, /同向主动成交 \+ 订单簿深度 35\/35/);
-    assert.match(historical, /两项合计封顶 35 分/);
-  }
-});
-
-test("six movement labels show the trigger, reference and worst prices alongside the saved score", () => {
-  const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 110, previous: 100, change: 10,
-    threshold: 3, seconds: 60, requiredMultiple: null, status: "alerted" };
-  for (const [position, points, label] of [
-    ["held", 35, "突破后站稳"], ["recovered", 30, "回吐后收复"],
-    ["retained", 20, "回吐未失守"], ["half", 15, "回吐一半"],
-    ["endangered", 5, "回吐即将失守"], ["lost", 0, "失守"],
-  ]) {
-    const records = mergeAlertHistory([], [spike], [{ event: { ...spike,
-      continuation: { status: "below-score", side: "long", target: 80,
-        score: { total: points, breakoutPoints: points, flowPoints: 0, pricePoints: 0, turnoverPoints: 0, rangePercent: null } },
-      breakoutObservation: { status: "ready", windowSeconds: 5, buyUsdt: 100, sellUsdt: 100, netPercent: 0,
-        position, targetPrice: 110, referencePrice: 100, worstPrice: 99, lastPrice: 108, lastTradeTime: 7000 },
-    } }]);
-    const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-    assert.match(html, new RegExp(`突破后走势 · ${label}`));
-    assert.match(html, new RegExp(`告警后走势评估 ${points}/35`));
-    assert.match(html, /门槛价 110/);
-    assert.match(html, /参考价 100，5 秒内最不利成交价 99/);
-  }
+  const table = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.match(table, /<strong>55 分<\/strong> · 做多 · 突破失守，跳过下单/);
+  assert.match(table, /105 \/ 111<div>原始参考价 100<\/div>/);
+  const html = renderAlertScore(records[0]);
+  assertScoreGroup(html, "历史振幅", "0/10");
+  assertScoreMetric(html, "振幅", "40.54%");
+  assert.doesNotMatch(html, /<h4>(告警后走势评估|强平|同向主动成交|成交额)<\/h4>|在币种深度调研查看强平估算|#coin-research/);
 });
 
 test("historical quietness displays its original 30-point breakdown", () => {
@@ -281,39 +313,56 @@ test("historical quietness displays its original 30-point breakdown", () => {
       quietness: { start: 1, end: 1000, rangePercent: 4, driftPercent: 1.5, maxCandlePercent: 0.8,
         rangePoints: 10, driftPoints: 5, candlePoints: 10, points: 25 } },
   } } }]);
-  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
-  assert.match(html, /异动前横盘平静度 25\/30 · 沿用本轮首报/);
-  assert.match(html, /整体振幅 4% · 10\/10/);
-  assert.match(html, /前后平均价偏移 1.5% · 5\/10/);
-  assert.match(html, /最大单根振幅 0.8% · 10\/10/);
-  assert.match(html, /告警成交额额外加分 \+10\/20/);
-  assert.doesNotMatch(html, /历史振幅 25\/10/);
+  const html = renderAlertScore(records[0]);
+  assertScoreGroup(html, "异动前横盘平静度", "25/30");
+  assertScoreMetric(html, "数据来源", "沿用本轮首报");
+  assertScoreMetric(html, "整体振幅", "4% · 10/10");
+  assertScoreMetric(html, "前后平均价偏移", "1.5% · 5/10");
+  assertScoreMetric(html, "最大单根振幅", "0.8% · 10/10");
+  assert.doesNotMatch(html, /<h4>历史振幅<\/h4>|告警成交额额外加分/);
 });
 
-test("pre-alert market state shows the selected 35-point result and both component scores", () => {
+test("pre-alert score shows the hourly sideways range and preserves historical scores", () => {
   const spike = { symbol: "CFGUSDT", level: 2, time: 2000, price: 110, previous: 100, change: 10,
     threshold: 3, seconds: 60, observationMinutes: 15, requiredMultiple: null, status: "alerted" };
-  const renderState = (marketState) => {
+  const renderState = (marketState, priceMaxPoints) => {
     const pricePoints = marketState?.points ?? 0;
     const records = mergeAlertHistory([], [spike], [{ event: { ...spike, continuation: {
-      status: "evaluated", side: "long", target: 80,
-      score: { total: 70 + pricePoints, breakoutPoints: 35, flowPoints: 25, pricePoints, turnoverPoints: 10,
-        rangePercent: marketState?.rangePercent ?? null, turnoverBonus: { first: false, multiple: 21, points: 10 },
-        marketState },
+      status: "evaluated", side: "long",
+      score: { total: pricePoints, pricePoints, priceMaxPoints,
+        rangePercent: marketState?.rangePercent ?? null, marketState },
     } } }]);
-    return renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+    return renderAlertScore(records[0]);
   };
+  const current = renderState({ start: 1, end: 1000, candleCount: 12, baselinePercent: 4, rangePercent: 5, points: 95 }, 100);
+  assertScoreMetric(current, "总分", "<strong>95 分</strong>");
+  assertScoreGroup(current, "异动前长线走势", "95/100");
+  assertScoreMetric(current, "数据来源", "沿用本轮首报");
+  assertScoreMetric(current, "K 线", "12 根小时线");
+  assertScoreMetric(current, "异动前横盘", "振幅 5%，首报上涨幅度 4%");
+  assert.doesNotMatch(current, /告警后走势评估|重点监控|异动前上升趋势|同向主动成交|订单簿深度|告警成交额/);
+  assertScoreGroup(renderState(null, 100), "异动前长线走势", "0/100");
+
   const state = { start: 1, end: 1000, baselinePercent: 5, rangePercent: 6.5, trendPercent: 1.25,
     peakPercent: 1.25, sidewaysPoints: 20, trendPoints: 35, points: 35, kind: "uptrend" };
-  const html = renderState(state);
-  assert.match(html, /异动前行情状态 35\/35 · 异动前上升趋势 · 沿用本轮首报/);
-  assert.match(html, /首报前回看区间/);
-  assert.match(html, /异动前横盘 20\/35（振幅 6\.5%，基准 5%）/);
-  assert.match(html, /异动前上升趋势 35\/35（收盘涨幅 1\.25%，最高涨幅 1\.25%）/);
+  const html = renderState({ ...state, candleCount: 12 });
+  assertScoreGroup(html, "异动前长线走势", "35/35");
+  assertScoreMetric(html, "判定结果", "异动前上升趋势");
+  assertScoreMetric(html, "数据来源", "沿用本轮首报");
+  assertScoreMetric(html, "K 线", "12 根小时线");
+  assert.match(html, /首报取数区间/);
+  assertScoreMetric(html, "异动前横盘", "20/35（振幅 6.5%，基准 5%）");
+  assertScoreMetric(html, "异动前上升趋势", "35/35（触发价涨幅 1.25%，最高涨幅 1.25%）");
   const sideways = renderState({ ...state, rangePercent: 4, sidewaysPoints: 35, kind: "sideways" });
-  assert.match(sideways, /异动前行情状态 35\/35 · 异动前横盘/);
+  assertScoreGroup(sideways, "异动前长线走势", "35/35");
+  assertScoreMetric(sideways, "判定结果", "异动前横盘");
+  assertScoreMetric(sideways, "K 线", "1 分钟线（历史评分）");
+  assertScoreMetric(sideways, "异动前上升趋势", "35/35（收盘涨幅 1.25%，最高涨幅 1.25%）");
+  const belowScore = renderState({ ...state, candleCount: 1, points: 0, sidewaysPoints: 0, trendPoints: 0, kind: "sideways" });
+  assertScoreMetric(belowScore, "判定结果", "未达到走势评分门槛");
   const unavailable = renderState(null);
-  assert.match(unavailable, /异动前行情状态 0\/35 · 沿用本轮首报/);
+  assertScoreGroup(unavailable, "异动前长线走势", "0/35");
+  assertScoreMetric(unavailable, "数据来源", "沿用本轮首报");
   assert.match(unavailable, /首报历史数据不足或获取失败，计 0 分/);
 });
 
@@ -343,6 +392,7 @@ test("position controls distinguish long and short exits and preserve a partial 
   const trade = { symbol: "BTCUSDT", side: "long", stopLoss: 95, takeProfit: 110, orders: [] };
   const controls = (trade) => renderToStaticMarkup(createElement(PositionControls, { trade, disabled: false, onManage: async () => {} }));
   const long = controls(trade);
+  assert.doesNotMatch(long, /持仓到期/);
   assert.match(long, />限价平多<\/button>/);
   assert.match(long, /name="stopLossPrice"/);
   assert.match(long, /name="takeProfitPrice"/);
@@ -351,6 +401,17 @@ test("position controls distinguish long and short exits and preserve a partial 
     execution: { filled: 0.5, quote: 51.5 } }] });
   assert.match(pending, /已成交 0.5 \/ 2/);
   assert.match(pending, />撤销限价平仓单<\/button>/);
+});
+
+test("active trade details display only an applicable holding deadline", () => {
+  const trade = {
+    id: "trade", symbol: "BTCUSDT", strategy: { id: "market-spike", name: "异动上涨监控策略" },
+    mode: "demo", side: "long", status: "open", amount: 1, notional: 100, entryPrice: 100,
+    stopLoss: 95, takeProfit: 110, orders: [], deadline: null,
+  };
+  const details = (trade) => renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.doesNotMatch(details(trade), /到期时间/);
+  assert.match(details({ ...trade, strategy: { id: "other-strategy", name: "Other" }, deadline: 1_800_000 }), /到期时间/);
 });
 
 test("trade rows show confirmed fills and combined fees with details collapsed", () => {
@@ -407,6 +468,14 @@ test("the account settings only show logout while an account is connected", () =
   assert.match(html, /已登录 实盘/);
   assert.match(html, />登出<\/button>/);
   assert.doesNotMatch(html, /<select|type="password"|>登录<\/button>/);
+});
+
+test("the account settings disable logout while the strategy is running", () => {
+  const html = renderToStaticMarkup(createElement(BinanceSettings, {
+    availability: "local", status: { mode: "demo", enabled: true, logoutBlockedByStrategy: true }, error: "",
+  }));
+  assert.match(html, /<button[^>]*\bdisabled\b[^>]*>登出<\/button>/);
+  assert.match(html, /请先停止策略再登出/);
 });
 
 test("while signed out, only demo and live can be selected for login", () => {

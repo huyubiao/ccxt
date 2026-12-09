@@ -4,11 +4,6 @@ export const MAX_ALERT_SECONDS = 300;
 export const MIN_ALERT_PERCENT = 2;
 export const MAX_ALERT_PERCENT = 100;
 export const DEFAULT_ALERT_PERCENT = 5;
-export const DEFAULT_TURNOVER_MULTIPLE = 5;
-export const MIN_TURNOVER_MULTIPLE = 2;
-export const MAX_TURNOVER_MULTIPLE = 100;
-export const TURNOVER_BASELINE_MINUTES = 60;
-export const ALERT_DEADLINE_MS = 8_000;
 export const ALERT_DAY_MS = 24 * 60 * 60 * 1000;
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MAX_U32 = 0xffffffff;
@@ -21,22 +16,17 @@ export type PriceAlertLevel = {
   level: number; previous: number; originalReference: number; target: number;
   threshold: number; sample: LevelSample; change: number; observationMinutes?: number;
 };
-export type PendingPriceAlert = { move: PriceAlertLevel; highestBand: number };
 type PriceAlertSeries = {
   latest: PriceAlertLevel;
   highestBand: number;
-  volume: AlertVolume;
   lastAlertTime: number;
 };
-export type LeveledPriceState = { samples: Sample[]; latest?: Sample; pending?: PendingPriceAlert; series?: PriceAlertSeries };
+export type LeveledPriceState = { samples: Sample[]; latest?: Sample; series?: PriceAlertSeries };
 export type AlertRatio = { ratio: number; long: number; short: number; time: number };
 export type AlertMarketContext = {
-  turnover: number | null;
   binanceAccounts: AlertRatio | null;
   binancePositions: AlertRatio | null;
 };
-export type AlertTurnover = { turnover: number | null; baseline: number | null };
-export type AlertVolume = AlertTurnover & { multiple: number | null };
 export type SpikeRecord = {
   symbol: string;
   time: number;
@@ -48,12 +38,14 @@ export type SpikeRecord = {
   threshold: number;
   seconds: number;
   level: number;
-  requiredMultiple: number | null;
   status: "pending" | "alerted" | "upgraded" | "below-threshold" | "unavailable" | "timed-out" | "skipped" | "interrupted";
-  volume?: AlertVolume;
 };
 
 export type SpikeIdentity = Pick<SpikeRecord, "symbol" | "time" | "threshold">;
+
+export function getSpikeSymbols(contracts: readonly { id: string }[]): Set<string> {
+  return new Set(contracts.map(({ id }) => id).filter((id) => id !== "BTCUSDT" && id !== "ETHUSDT"));
+}
 
 export function spikeKey({ symbol, time, threshold }: SpikeIdentity) {
   return `${symbol}:${time}:${threshold}`;
@@ -87,27 +79,6 @@ export function parseAlertObservation(minutesInput: unknown, upInput: unknown): 
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
-}
-
-export function parseTurnoverMultiple(input: unknown): number {
-  return monitorNumberOrDefault(input, DEFAULT_TURNOVER_MULTIPLE,
-    (value) => value >= MIN_TURNOVER_MULTIPLE && value <= MAX_TURNOVER_MULTIPLE);
-}
-
-export function getTurnoverBaseline(minutes: (number | undefined)[], seconds: number): number | null {
-  if (minutes.length !== TURNOVER_BASELINE_MINUTES ||
-      !minutes.every((amount): amount is number => amount !== undefined && Number.isFinite(amount) && amount >= 0)) return null;
-  const sorted = minutes.toSorted((a, b) => a - b);
-  const middle = TURNOVER_BASELINE_MINUTES / 2;
-  const baseline = (sorted[middle - 1] / 2 + sorted[middle] / 2) * (seconds / 60);
-  return Number.isFinite(baseline) && baseline > 0 ? baseline : null;
-}
-
-export function getTurnoverMultiple({ turnover, baseline }: AlertTurnover): number | null {
-  if (turnover === null || !Number.isFinite(turnover) || turnover < 0 ||
-      baseline === null || !Number.isFinite(baseline) || baseline <= 0) return null;
-  const multiple = turnover / baseline;
-  return Number.isFinite(multiple) ? multiple : null;
 }
 
 function readSignedThreshold(value: string): number | null {
@@ -188,13 +159,6 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
   observation: AlertObservationRule = DEFAULT_ALERT_OBSERVATION) {
   if (!isNewSample(sample, state.latest)) return null;
   state.latest = sample;
-  if (state.pending) {
-    if (sample.price <= state.pending.move.originalReference) {
-      state.pending = undefined;
-      state.samples.push(sample);
-    }
-    return null;
-  }
   const series = state.series;
   if (series) {
     const elapsed = (sample.sampledAt ?? sample.time) - series.lastAlertTime;
@@ -204,7 +168,7 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
       if (!move) return null;
       series.latest = move;
       series.lastAlertTime = sample.sampledAt ?? sample.time;
-      return { move, needsTurnover: false as const, volume: series.volume };
+      return move;
     }
     state.series = undefined;
     state.samples.push(sample);
@@ -222,21 +186,11 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
     return null;
   }
   const logStep = Math.log1p(observation.upPercent / 100);
-  const pending = { move, highestBand: reachedBand(reference, sample.price, logStep) };
   state.samples.length = 0;
-  state.pending = pending;
-  return { move, pending, needsTurnover: true as const };
-}
-
-export function settlePriceAlert(state: LeveledPriceState, pending: PendingPriceAlert,
-  confirmation: { volume: AlertVolume; confirmedAt: number } | null) {
-  if (state.pending !== pending) return;
-  state.pending = undefined;
-  if (confirmation) {
-    state.series = {
-      latest: pending.move, highestBand: pending.highestBand, volume: confirmation.volume, lastAlertTime: confirmation.confirmedAt,
-    };
-  } else if (state.latest) {
-    state.samples.push(state.latest);
-  }
+  state.series = {
+    latest: move,
+    highestBand: reachedBand(reference, sample.price, logStep),
+    lastAlertTime: sample.sampledAt ?? sample.time,
+  };
+  return move;
 }

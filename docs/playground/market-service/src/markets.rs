@@ -100,7 +100,7 @@ impl From<UpstreamError> for MarketError {
         match error {
             UpstreamError::RateLimit => Self::RateLimit,
             UpstreamError::Missing => Self::Missing,
-            UpstreamError::Unavailable => Self::Unavailable,
+            _ => Self::Unavailable,
         }
     }
 }

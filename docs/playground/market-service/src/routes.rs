@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{rejection::JsonRejection, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -11,12 +10,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 
-use crate::binance::{number, Binance, Endpoint, VOLUME_DELAY_MS};
+use crate::binance::{number, Binance, Endpoint};
 use crate::markets::{Exchange, Kind, MarketError, Markets};
-use crate::notifications::{format_event, Notifier};
+use crate::notifications::{format_test, Notifier};
 use crate::now_ms;
-use crate::store::Store;
-use crate::strategy::{Rule, MAX_WINDOW_SECONDS, MIN_WINDOW_SECONDS, SPIKE_DEADLINE_MS};
+use crate::store::{Store, ALERT_HISTORY_LIMIT};
+use crate::strategy::Rule;
 use crate::trading::{PositionRequest, Trader};
 
 const DAY_MS: i64 = 86_400_000;
@@ -320,7 +319,6 @@ async fn contracts(State(Service { binance, .. }): State<Service>) -> Response {
 struct AlertQuery {
     symbol: Option<String>,
     view: Option<String>,
-    seconds: Option<String>,
     time: Option<String>,
 }
 
@@ -365,51 +363,16 @@ async fn alert_context(
             Err(_) => error(StatusCode::BAD_GATEWAY, "暂时无法取得告警行情。"),
         };
     }
-    let turnover_view = query.view.as_deref() == Some("turnover");
-    let minimum = if turnover_view { MIN_WINDOW_SECONDS } else { 1 };
-    let Some(seconds) = query
-        .seconds
-        .as_deref()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|seconds| (minimum..=MAX_WINDOW_SECONDS).contains(seconds))
-    else {
-        return invalid();
-    };
-    if !(now - 3_600_000..=now + 5_000).contains(&time) {
+    if !matches!(query.view.as_deref(), None | Some("ratios"))
+        || !(now - 3_600_000..=now + 5_000).contains(&time)
+    {
         return invalid();
     }
-    let contract = match binance.contract(symbol).await {
-        Ok(Some(contract)) => contract,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "找不到此合约。"),
-        Err(_) => return error(StatusCode::BAD_GATEWAY, "暂时无法取得告警行情。"),
-    };
-    if turnover_view {
-        let budget = (now + SPIKE_DEADLINE_MS - now_ms()).max(0) as u64;
-        let delay = time + VOLUME_DELAY_MS - now_ms();
-        let turnover = async {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
-            }
-            binance.compare_turnover(&contract, time + 1, seconds).await
-        };
-        let Ok(volume) = tokio::time::timeout(Duration::from_millis(budget), turnover).await else {
-            return error(StatusCode::GATEWAY_TIMEOUT, "成交额核验超时。");
-        };
-        return no_store(
-            Json(json!({"turnover": volume.turnover, "baseline": volume.baseline})).into_response(),
-        );
+    match binance.contract(symbol).await {
+        Ok(Some(_)) => no_store(Json(binance.ratios(symbol, time).await).into_response()),
+        Ok(None) => error(StatusCode::NOT_FOUND, "找不到此合约。"),
+        Err(_) => error(StatusCode::BAD_GATEWAY, "暂时无法取得告警行情。"),
     }
-    let (mut context, turnover) = tokio::join!(binance.ratios(symbol, time), async {
-        if query.view.as_deref() == Some("ratios") {
-            None
-        } else {
-            binance
-                .turnover(&contract, time - i64::from(seconds) * 1_000, time + 1)
-                .await
-        }
-    });
-    context.turnover = turnover;
-    no_store(Json(context).into_response())
 }
 
 async fn require_local_token(
@@ -472,7 +435,7 @@ async fn monitor_rule(
     let Some((rule, revision)) = rule else {
         return error(
             StatusCode::BAD_REQUEST,
-            "请检查告警时间窗口、上涨幅度、成交额倍数、观察期和延续评分参数。",
+            "请检查告警时间窗口、上涨幅度和观察期。首投至少为 5 USDT，最高投入金额不得低于首投金额。",
         );
     };
     if rule.continuation.auto_trade {
@@ -540,7 +503,7 @@ async fn monitor_delete(
         .as_array()
         .filter(|rows| {
             !rows.is_empty()
-                && rows.len() <= 100
+                && rows.len() <= ALERT_HISTORY_LIMIT as usize
                 && rows.iter().all(|row| {
                     text_within(&row["symbol"], 64)
                         && valid_record_time(&row["time"])
@@ -598,7 +561,7 @@ async fn notification_send(
         return notification_response(StatusCode::PAYLOAD_TOO_LARGE, "invalid-event");
     }
     let event = body.map(|Json(value)| value).unwrap_or_default();
-    let Some(message) = format_event(&event) else {
+    let Some(message) = format_test(&event) else {
         return notification_response(StatusCode::BAD_REQUEST, "invalid-event");
     };
     let status = state.notifier.send(message).await;
@@ -826,9 +789,10 @@ mod tests {
         assert_eq!(saved.up, 6.0);
         assert_eq!(saved.observation.up_percent, 4.0);
         assert_eq!(saved.continuation.lookback_hours, 16);
-        assert_eq!(saved.continuation.max_range_percent, 6.5);
         assert_eq!(saved.continuation.initial_notional, 12.5);
-        assert_eq!(saved.continuation.max_round_notional, 35.0);
+        let continuation = serde_json::to_value(saved.continuation).unwrap();
+        assert!(continuation.get("maxRangePercent").is_none());
+        assert_eq!(continuation["maxRoundNotional"], 35.0);
 
         let request = axum::http::Request::builder()
             .uri("/api/markets/background-monitor")
@@ -837,18 +801,75 @@ mod tests {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(json!({
-                "enabled": true, "notify": false, "up": 6, "seconds": 30,
+                "enabled": true, "notify": false, "up": 100, "seconds": 30,
                 "turnoverMultiple": 101, "observation": {"minutes": null, "upPercent": 4},
                 "continuation": {"lookbackHours": 3.5, "maxRangePercent": ""}
             }).to_string()))
             .unwrap();
         assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
         let saved = store.rule().unwrap();
-        assert_eq!(saved.turnover_multiple, 5.0);
+        assert!(serde_json::to_value(saved).unwrap().get("turnoverMultiple").is_none());
+        assert_eq!(saved.up, 100.0);
         assert_eq!(saved.observation.minutes, 15);
         assert_eq!(saved.observation.up_percent, 4.0);
         assert_eq!(saved.continuation.lookback_hours, 12);
-        assert_eq!(saved.continuation.max_range_percent, 5.0);
+    }
+
+    #[tokio::test]
+    async fn monitor_returns_the_latest_thousand_alerts_and_accepts_deleting_all_of_them() {
+        let token: Arc<str> = "a".repeat(64).into();
+        let store = Arc::new(Store::open_memory().unwrap());
+        let rule = Rule { enabled: true, ..Rule::default() };
+        store.save_rule(rule).unwrap();
+        let now = now_ms();
+        assert!(store.heartbeat("owner", "connected", now).unwrap());
+        let rows: Vec<_> = (1..=1_001).map(|time| json!({
+            "symbol": "BTCUSDT", "time": time, "threshold": 5,
+        })).collect();
+        for identity in &rows {
+            let mut event = identity.clone();
+            event["status"] = json!("alerted");
+            let time = event["time"].as_i64().unwrap();
+            store.record_spike(&event).unwrap();
+            assert!(store.confirm(&time.to_string(), &event, rule, "owner", 0, now + time).unwrap());
+        }
+        let app = router(
+            Arc::new(Binance::new()), Some(store), Arc::new(Notifier::new(false).unwrap()),
+            None, Some(token.clone()),
+        ).unwrap();
+        let request = |method, body| axum::http::Request::builder()
+            .uri("/api/markets/background-monitor")
+            .method(method)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+
+        let response = app.clone().oneshot(request(Method::GET, Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["spikes"].as_array().unwrap().len(), 1_000);
+        assert_eq!(data["spikes"][0]["time"], 1_001);
+        assert_eq!(data["spikes"][999]["time"], 2);
+        assert_eq!(data["records"].as_array().unwrap().len(), 1_000);
+        assert_eq!(data["records"][0]["event"]["time"], 1_001);
+        assert_eq!(data["records"][999]["event"]["time"], 2);
+
+        let oversized = Body::from(serde_json::to_string(&rows).unwrap());
+        let response = app.clone().oneshot(request(Method::DELETE, oversized)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let visible = Body::from(serde_json::to_string(&rows[1..]).unwrap());
+        let response = app.oneshot(request(Method::DELETE, visible)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["spikes"].as_array().unwrap().len(), 1);
+        assert_eq!(data["spikes"][0]["time"], 1);
+        assert_eq!(data["records"].as_array().unwrap().len(), 1);
+        assert_eq!(data["records"][0]["event"]["time"], 1);
     }
 
     #[tokio::test]

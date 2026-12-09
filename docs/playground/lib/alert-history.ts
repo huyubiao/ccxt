@@ -1,7 +1,7 @@
-import type { BackgroundRecord, BreakoutObservation, ContinuationResult } from "./background-monitor-types";
+import type { BackgroundAlert, BackgroundRecord, ContinuationResult } from "./background-monitor-types";
 import { spikeKey, type SpikeRecord } from "./price-alerts";
 
-export const SPIKE_RECORD_LIMIT = 100;
+export const SPIKE_RECORD_LIMIT = 1_000;
 const STORAGE_KEY = "ccxt-market-spike-records";
 
 export const spikeStatusLabels: Record<SpikeRecord["status"], string> = {
@@ -15,11 +15,9 @@ export const spikeStatusLabels: Record<SpikeRecord["status"], string> = {
   interrupted: "核验已中断",
 };
 
-export type AlertHistoryRow = SpikeRecord & {
+export type AlertHistoryRow = SpikeRecord & Pick<BackgroundAlert, "openingOrder"> & {
   roundId?: string;
-  legacyMultiple?: number | null;
   continuation?: ContinuationResult;
-  breakoutObservation?: BreakoutObservation;
   protectionError?: string;
 };
 
@@ -28,16 +26,16 @@ export function mergeAlertHistory(
 ): AlertHistoryRow[] {
   const rows = new Map<string, AlertHistoryRow>(browser.map((row) => [spikeKey(row), row]));
   for (const { event } of confirmed) {
-    rows.set(spikeKey(event), { ...event, requiredMultiple: null, status: "alerted", legacyMultiple: event.multiple });
+    rows.set(spikeKey(event), { ...event, status: "alerted" });
   }
   for (const row of server) {
     const key = spikeKey(row);
     const confirmedRow = rows.get(key);
     rows.set(key, row.status === "alerted" && confirmedRow?.status === "alerted"
-      ? { ...row, volume: row.volume ?? confirmedRow.volume, legacyMultiple: confirmedRow.legacyMultiple,
+      ? { ...row,
         originalReference: row.originalReference ?? confirmedRow.originalReference,
         observationMinutes: row.observationMinutes ?? confirmedRow.observationMinutes,
-        roundId: confirmedRow.roundId, continuation: confirmedRow.continuation, breakoutObservation: confirmedRow.breakoutObservation,
+        roundId: confirmedRow.roundId, continuation: confirmedRow.continuation, openingOrder: confirmedRow.openingOrder,
         protectionError: confirmedRow.protectionError }
       : row);
   }
@@ -51,7 +49,6 @@ export function readSpikeRecords(): SpikeRecord[] {
     return rows.filter((row): row is SpikeRecord => row && typeof row.symbol === "string" &&
       Number.isSafeInteger(row.time) && row.time > 0 && row.time <= 8.64e15 &&
       [row.price, row.previous, row.change, row.threshold, row.seconds].every(Number.isFinite) &&
-      (row.requiredMultiple === null || Number.isFinite(row.requiredMultiple)) &&
       Object.hasOwn(spikeStatusLabels, row.status))
       .slice(0, SPIKE_RECORD_LIMIT)
       .map((row) => ({
