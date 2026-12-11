@@ -1,4 +1,5 @@
 CREATE TABLE IF NOT EXISTS monitor_rule (key INTEGER PRIMARY KEY CHECK (key = 1), value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS monitor_opening_pause (symbol TEXT PRIMARY KEY, until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS monitor_worker (
     key INTEGER PRIMARY KEY CHECK (key = 1), owner TEXT, heartbeat INTEGER NOT NULL, state TEXT NOT NULL
 );
@@ -10,6 +11,9 @@ CREATE TABLE IF NOT EXISTS monitor_alert (
 );
 CREATE INDEX IF NOT EXISTS monitor_alert_time ON monitor_alert (confirmedAt);
 CREATE INDEX IF NOT EXISTS monitor_alert_queue ON monitor_alert (delivery, nextAttempt);
+CREATE INDEX IF NOT EXISTS monitor_alert_round_level ON monitor_alert (
+    json_extract(event, '$.roundId'), json_extract(event, '$.level')
+);
 CREATE TABLE IF NOT EXISTS monitor_spike (id TEXT PRIMARY KEY, event TEXT NOT NULL, time INTEGER NOT NULL, status TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS monitor_spike_time ON monitor_spike (time);
 CREATE TABLE IF NOT EXISTS monitor_deleted_spike (id TEXT PRIMARY KEY, symbol TEXT NOT NULL, time INTEGER NOT NULL, threshold REAL NOT NULL);

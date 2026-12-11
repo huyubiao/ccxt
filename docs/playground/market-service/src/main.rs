@@ -1,4 +1,5 @@
 mod binance;
+mod candles;
 mod clock;
 mod holders;
 mod liquidation;
@@ -73,24 +74,41 @@ async fn main() -> store::Result<()> {
             Arc::clone(&binance),
         ))
     });
-    let app = routes::router(binance.clone(), store.clone(), notifier.clone(), trader.clone(), token)?;
+    let (candle_warmup, readiness) = tokio::sync::watch::channel(candles::CandleWarmup::default());
+    let app = routes::router(binance.clone(), store.clone(), notifier.clone(), trader.clone(), token, readiness)?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let candle_store = store.as_ref().and_then(|store| {
+        let path = store.minute_candle_path();
+        match candles::CandleStore::open(&path) {
+            Ok(candles) => Some(Arc::new(candles)),
+            Err(error) => {
+                eprintln!("Unable to open Binance minute candle database at {}: {error}", path.display());
+                None
+            }
+        }
+    });
+    let candle_worker = candle_store.as_ref().map(|store| tokio::spawn(
+        candles::supervise(Arc::clone(&binance), Arc::clone(store), candle_warmup, stopped.clone()),
+    ));
     let notifications = store.as_ref().map(|store| tokio::spawn(
         notifications::supervise(Arc::clone(store), notifier, stopped.clone()),
     ));
     let trading = trader.as_ref().map(|trader| tokio::spawn(trading::supervise(Arc::clone(trader), stopped.clone())));
-    let worker = store.zip(trader).map(|(store, trader)| {
+    let worker = if let Some((store, trader)) = store.zip(trader) {
+        let owner = uuid::Uuid::new_v4().to_string();
+        store.claim_monitor_on_startup(&owner, now_ms())?;
         let evaluator = Arc::new(spike_trade::Evaluator {
             store: Arc::clone(&store), binance: Arc::new(binance::Binance::new()), trader,
-            stop: stopped.clone(), slots: tokio::sync::Semaphore::new(2),
+            candles: candle_store, stop: stopped.clone(), slots: tokio::sync::Semaphore::new(2),
         });
-        tokio::spawn(monitor::supervise(
+        Some(tokio::spawn(monitor::supervise(
             store,
             Arc::clone(&binance),
             evaluator,
+            owner,
             stopped,
-        ))
-    });
+        )))
+    } else { None };
     writeln!(
         std::io::stdout(),
         "PLAYGROUND_MARKET_SERVICE_ADDRESS={address}"
@@ -109,6 +127,9 @@ async fn main() -> store::Result<()> {
     }
     if let Some(notifications) = notifications {
         notifications.await?;
+    }
+    if let Some(worker) = candle_worker {
+        worker.await?;
     }
     spike_log::flush().await;
     served?;

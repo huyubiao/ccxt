@@ -143,6 +143,9 @@ pub struct Sample {
     pub price: f64,
 }
 
+pub(crate) const DRAWDOWN_PAUSE_MS: i64 = 3_600_000;
+pub(crate) const DRAWDOWN_PAUSE_REASON: &str = "近期跌幅触发保护，已暂停该币自动开仓。";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Move {
     pub level: u32,

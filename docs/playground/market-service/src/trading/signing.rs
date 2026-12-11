@@ -30,6 +30,15 @@ impl TradingClient {
         }
     }
 
+    pub(super) fn sync_clock_from(&mut self, primary: &Self) {
+        if let Some(sample) = primary.clock {
+            if self.clock.is_none_or(|current| sample.newer_than(&current)) {
+                self.clock = Some(sample);
+                self.next_refresh = primary.next_refresh;
+            }
+        }
+    }
+
     pub(super) async fn refresh_if_due(&mut self) {
         if Instant::now() >= self.next_refresh {
             self.refresh_clock().await;
@@ -75,14 +84,17 @@ impl TradingClient {
         request: impl for<'a> FnMut(&'a mut BinanceusdmCore, &'a C) -> BoxFuture<'a, ExchangeValue>
             + Send,
     ) -> Result<ExchangeValue, ExchangeError> {
-        self.signed_with_reservation(false, context, request).await
+        let mut request = request;
+        self.signed_with_reservation(false, context, |core, context, _| {
+            Box::pin(call_typed(request(core, context)))
+        }).await
     }
 
     pub(super) async fn signed_with_reservation<C: Sync>(
         &mut self,
         reserved: bool,
         context: &C,
-        mut request: impl for<'a> FnMut(&'a mut BinanceusdmCore, &'a C) -> BoxFuture<'a, ExchangeValue>
+        mut request: impl for<'a> FnMut(&'a mut BinanceusdmCore, &'a C, bool) -> BoxFuture<'a, Result<ExchangeValue, ExchangeError>>
             + Send,
     ) -> Result<ExchangeValue, ExchangeError> {
         for attempt in 0..2 {
@@ -100,13 +112,7 @@ impl TradingClient {
                 ExchangeValue::Int(system_time_ms() - signing_now),
             );
 
-            let rate_limit = self.core.enableRateLimit.clone();
-            if reserved && attempt == 0 {
-                // The first submission has already been charged by reserve_entry_request.
-                self.core.enableRateLimit = ExchangeValue::Bool(false);
-            }
-            let response = call_typed(request(&mut self.core, context)).await;
-            self.core.enableRateLimit = rate_limit;
+            let response = request(&mut self.core, context, reserved && attempt == 0).await;
             // Binance rejects -1021 during timestamp validation, before executing the request.
             if response.as_ref().is_err_and(invalid_timestamp) {
                 self.clock = None;

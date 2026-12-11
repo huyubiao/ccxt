@@ -9,7 +9,13 @@ use crate::binance::{Binance, Endpoint};
 
 const TIME_SAMPLE_COUNT: usize = 3;
 const TIME_SAMPLE_TIMEOUT: Duration = Duration::from_millis(2500);
+pub(crate) const DAY_MS: i64 = 86_400_000;
+const BEIJING_OFFSET_MS: i64 = 28_800_000;
 static CLOCK: OnceLock<TimeSample> = OnceLock::new();
+
+pub(crate) fn beijing_day_start(time: i64) -> i64 {
+    time - (time + BEIJING_OFFSET_MS).rem_euclid(DAY_MS)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +23,7 @@ pub(crate) struct ServerTime {
     pub(crate) server_time: i64,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct TimeSample {
     received_at: Instant,
     server_time: i64,
@@ -24,6 +31,10 @@ pub(crate) struct TimeSample {
 }
 
 impl TimeSample {
+    pub(crate) fn newer_than(&self, other: &Self) -> bool {
+        self.received_at > other.received_at
+    }
+
     fn new(start: Instant, round_trip: Duration, server_time: i64) -> Self {
         Self { received_at: start + round_trip, server_time, round_trip }
     }

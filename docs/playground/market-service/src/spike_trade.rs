@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,13 +7,19 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Semaphore};
 
 use crate::binance::{number, Binance, Contract, Endpoint, UpstreamError};
+use crate::candles::{CandleStore, HISTORY_HOURS, HOUR_MS};
 use crate::now_ms;
 use crate::spike_log::SpikeTrace;
-use crate::store::{Result, Store};
-use crate::strategy::{spike_deadline, Move, Rule, SpikeTrailing, MARKET_SPIKE_ID, MARKET_SPIKE_NAME, SPIKE_DEADLINE_MS};
-use crate::trading::{OrderIntent, Side, SpikeExitPlan, SpikeRound, Trader};
+use crate::store::{EntryStage, Result, Store};
+use crate::strategy::{
+    spike_deadline, Move, Rule, SpikeTrailing, DRAWDOWN_PAUSE_REASON, MARKET_SPIKE_ID, MARKET_SPIKE_NAME,
+    SPIKE_DEADLINE_MS,
+};
+use crate::trading::{
+    FirstEntryValidity, OrderIntent, ScoredIncreaseTrigger, Side, SpikeExitPlan, SpikeRound, Trader,
+    FIRST_ENTRY_EXPIRED, FIRST_ENTRY_INVALIDATED,
+};
 
-const HOUR_MS: i64 = 3_600_000;
 const MAX_UPGRADE_SCORE_AGE_MS: i64 = 45_000;
 const MARKET_STATE_TIMEOUT_MS: i64 = 5_000;
 const MARKET_STATE_MAX_POINTS: u8 = 100;
@@ -182,6 +189,7 @@ pub struct Evaluator {
     pub store: Arc<Store>,
     pub binance: Arc<Binance>,
     pub trader: Arc<Trader>,
+    pub candles: Option<Arc<CandleStore>>,
     pub stop: watch::Receiver<bool>,
     pub slots: Semaphore,
 }
@@ -189,22 +197,33 @@ pub struct Evaluator {
 impl Evaluator {
     pub(crate) async fn open_first(
         &self, id: &str, owner: &str, version: i64, rule: Rule, contract: &Contract, movement: Move, round_id: &str,
+        active_round: watch::Receiver<()>,
     ) -> Result<()> {
         let time = movement.sample.time;
+        let first_entry = FirstEntryValidity::new(time, active_round);
         let limit = movement.sample.price * 1.01;
         let budget = rule.continuation.initial_notional;
         let mut result = json!({"plannedNotional":budget,"limitPrice":limit});
-        let guard = |claim| {
-            if *self.stop.borrow() || !self.store.allow_spike_order(id, owner, version, rule, now_ms(), claim)
+        let paused_until = AtomicI64::new(0);
+        let guard = |stage| {
+            first_entry.remaining_ms()?;
+            if *self.stop.borrow() || !self.store.allow_spike_order(id, owner, version, rule, now_ms(), stage)
                 .map_err(|error| error.to_string())?
             {
+                first_entry.remaining_ms()?;
                 return Err("告警已中断或策略设置已变更。".into());
+            }
+            if let Some(until) = self.store.spike_opening_paused_until(&contract.id, now_ms()).map_err(|error| error.to_string())? {
+                paused_until.store(until, Ordering::Relaxed);
+                return Err(DRAWDOWN_PAUSE_REASON.into());
             }
             Ok(())
         };
         let submit = async {
-            guard(false)?;
-            let prepared = self.trader.prepare_spike_entry(contract, Side::Long, time).await?;
+            guard(EntryStage::Pending)?;
+            let prepared = tokio::time::timeout_at(spike_deadline(time),
+                self.trader.prepare_spike_entry(contract, Side::Long, time)).await
+                .map_err(|_| FIRST_ENTRY_EXPIRED)??;
             let Some(prepared) = prepared else { return Ok(None); };
             let step = rule.observation.up_percent;
             let intent = OrderIntent {
@@ -219,8 +238,12 @@ impl Evaluator {
                 max_hold_seconds: None,
                 note: "首报告警 IOC 限价开仓".into(),
             };
-            let round = SpikeRound { max_notional: rule.continuation.max_round_notional,
-                trailing: SpikeTrailing::new(movement, rule.observation) };
+            let round = SpikeRound {
+                max_notional: rule.continuation.max_round_notional,
+                trailing: SpikeTrailing::new(movement, rule.observation),
+                trend_drawdown_percent: rule.up,
+                first_entry: first_entry.clone(),
+            };
             self.trader.submit_prepared_spike(intent, prepared, round_id, round, guard).await.map(Some)
         };
         let status = match submit.await {
@@ -237,9 +260,19 @@ impl Evaluator {
                 }
             }
             Ok(None) => "no-account",
+            Err(error) if error == DRAWDOWN_PAUSE_REASON || error.strip_prefix("开仓失败：") == Some(DRAWDOWN_PAUSE_REASON) => {
+                result["pausedUntil"] = json!(paused_until.load(Ordering::Relaxed));
+                result["error"] = json!(DRAWDOWN_PAUSE_REASON);
+                "drawdown-paused"
+            }
             Err(error) => {
+                let status = match error.as_str() {
+                    FIRST_ENTRY_EXPIRED => "timed-out",
+                    FIRST_ENTRY_INVALIDATED => "interrupted",
+                    _ => "failed",
+                };
                 result["error"] = json!(error);
-                "failed"
+                status
             }
         };
         result["status"] = json!(status);
@@ -257,10 +290,17 @@ impl Evaluator {
             (time + MARKET_STATE_TIMEOUT_MS - now_ms()).max(0) as u64,
         );
         let fetch = async {
+            let hours = job.rule.continuation.lookback_hours;
+            if hours <= HISTORY_HOURS {
+                let state = cached_market_state(self.candles.as_deref(), &job.contract, time, hours, baseline_percent).await;
+                trace.event("minute_candle_cache", if state.is_ok() { "ready" } else { "unavailable" },
+                    json!({"lookbackHours":hours}));
+                return state;
+            }
             let _slot = trace.measure_result("wait_market_state_slot", self.slots.acquire()).await
                 .map_err(|_| MetricIssue::new("market-state-slot-closed", Value::Null))?;
             historical_market_state(&self.binance, &job.contract, time,
-                job.rule.continuation.lookback_hours, baseline_percent, trace).await
+                hours, baseline_percent, trace).await
         };
         let state = capture_metric(trace, "first_market_state", deadline, fetch).await;
         self.store.save_round_market_state(&job.round_id, time,
@@ -373,8 +413,12 @@ impl Evaluator {
         };
         result["addition"] = json!(true);
         result["status"] = json!("add-skipped");
-        let allowed = |claim| self.store.allow_spike_increase(&job.id, &job.owner, job.version, job.rule, now_ms(), claim);
-        if !allowed(false)? {
+        if self.store.spike_opening_paused_until(&job.contract.id, now_ms())?.is_some() {
+            result["error"] = json!(DRAWDOWN_PAUSE_REASON);
+            return Ok(());
+        }
+        let allowed = |stage| self.store.allow_spike_increase(&job.id, &job.owner, job.version, job.rule, now_ms(), stage);
+        if !allowed(EntryStage::Pending)? {
             result["error"] = json!("本轮曾达到 5 级，或自动下单设置已变化。");
             return Ok(());
         }
@@ -390,15 +434,21 @@ impl Evaluator {
             result["error"] = json!("没有已成交且可补仓的首单。");
             return Ok(());
         };
-        let guard = |claim| {
+        let guard = |stage| {
             if *self.stop.borrow() || now_ms() >= job.trigger_time + SPIKE_DEADLINE_MS
-                || !allowed(claim).map_err(|error| error.to_string())?
+                || !allowed(stage).map_err(|error| error.to_string())?
             {
                 return Err("本轮补仓时限、告警级别或自动下单设置已变化。".into());
             }
+            if self.store.spike_opening_paused_until(&job.contract.id, now_ms()).map_err(|error| error.to_string())?.is_some() {
+                return Err(DRAWDOWN_PAUSE_REASON.into());
+            }
             Ok(())
         };
-        match self.trader.submit_scored_increase(id, &job.round_id, job.trigger_time, target, guard).await {
+        let trigger = ScoredIncreaseTrigger {
+            alert_time: job.trigger_time, alert_level: job.level, score, minimum_score: MIN_INCREASE_SCORE,
+        };
+        match self.trader.submit_scored_increase(id, &job.round_id, trigger, target, guard).await {
             Ok(Some((budget, trade))) => {
                 let order = trade["orders"].as_array().and_then(|orders| orders.iter().find(|order| order["kind"] == "add-entry"));
                 result["plannedNotional"] = json!(budget);
@@ -414,17 +464,16 @@ impl Evaluator {
             }
             Ok(None) => result["error"] = json!("本轮预算已用完，或首单当前无法补仓。"),
             Err(error) => {
-                result["status"] = json!("failed");
+                if error != DRAWDOWN_PAUSE_REASON {
+                    result["status"] = json!("failed");
+                }
                 result["error"] = json!(error);
             }
         }
         Ok(())
     }
 }
-async fn historical_market_state(
-    binance: &Binance, contract: &Contract, trigger_time: i64, candle_count: u32, baseline_percent: f64,
-    trace: SpikeTrace<'_>,
-) -> Metric<MarketState> {
+fn market_state_bounds(contract: &Contract, trigger_time: i64, candle_count: u32) -> Metric<(i64, i64)> {
     let (start, end) = market_state_window(trigger_time, candle_count);
     let listing_hour = contract.onboard_at.div_euclid(HOUR_MS) * HOUR_MS;
     if start < listing_hour || start <= 0 {
@@ -432,6 +481,24 @@ async fn historical_market_state(
             "start":start,"triggerAt":trigger_time,"candleCount":candle_count,"onboardAt":contract.onboard_at,
         })));
     }
+    Ok((start, end))
+}
+
+async fn cached_market_state(
+    candles: Option<&CandleStore>, contract: &Contract, trigger_time: i64, candle_count: u32, baseline_percent: f64,
+) -> Metric<MarketState> {
+    let (start, end) = market_state_bounds(contract, trigger_time, candle_count)?;
+    let missing = || MetricIssue::new("incomplete-minute-candle-cache", kline_window(start, end));
+    let (high, low) = candles.ok_or_else(missing)?.scoring_range(&contract.id, start, end, now_ms())
+        .await.ok_or_else(missing)?;
+    score_market_range(start, end, candle_count, baseline_percent, high, low)
+}
+
+async fn historical_market_state(
+    binance: &Binance, contract: &Contract, trigger_time: i64, candle_count: u32, baseline_percent: f64,
+    trace: SpikeTrace<'_>,
+) -> Metric<MarketState> {
+    let (start, end) = market_state_bounds(contract, trigger_time, candle_count)?;
     let mut cursor = start;
     let mut rows = Vec::new();
     while cursor < end {
@@ -458,9 +525,6 @@ fn measure_market_state(rows: &[Value], trigger_time: i64, candle_count: u32, ba
     if rows.is_empty() {
         return Err(MetricIssue::new("insufficient-market-state-klines", kline_window(start, end)));
     }
-    if !baseline_percent.is_finite() || baseline_percent <= 0.0 {
-        return Err(MetricIssue::new("invalid-market-state-baseline", json!({"baselinePercent":baseline_percent})));
-    }
     let mut high: f64 = 0.0;
     let mut low = f64::INFINITY;
     for (index, row) in rows.iter().enumerate() {
@@ -473,6 +537,15 @@ fn measure_market_state(rows: &[Value], trigger_time: i64, candle_count: u32, ba
         let candle_high = number(&row[2]).filter(|price| *price >= candle_low).ok_or_else(|| invalid("high"))?;
         high = high.max(candle_high);
         low = low.min(candle_low);
+    }
+    score_market_range(start, end, candle_count, baseline_percent, high, low)
+}
+
+fn score_market_range(
+    start: i64, end: i64, candle_count: u32, baseline_percent: f64, high: f64, low: f64,
+) -> Metric<MarketState> {
+    if !baseline_percent.is_finite() || baseline_percent <= 0.0 {
+        return Err(MetricIssue::new("invalid-market-state-baseline", json!({"baselinePercent":baseline_percent})));
     }
     let prices = MarketStatePrices { high, low };
     let range_percent = (high - low) / low * 100.0;
@@ -592,7 +665,7 @@ mod tests {
         let evaluator = Evaluator {
             store: store.clone(), binance: binance.clone(),
             trader: Arc::new(Trader::new(crate::trading::Settings::from_lookup(|_| None), store.clone(), binance)),
-            stop: stopped, slots: Semaphore::new(0),
+            stop: stopped, slots: Semaphore::new(0), candles: None,
         };
         let rule = Rule { enabled: true, up: 10.0, ..Rule::default() };
         store.save_rule(rule).unwrap();
@@ -648,20 +721,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_first_alert_scores_hourly_history_and_records_unavailable_data() {
-        use axum::{extract::Query, routing::get, Json, Router};
-        use std::collections::HashMap;
-
+    async fn confirmed_first_alert_scores_cached_hours_and_records_incomplete_data() {
+        use crate::candles::{Candle, CandleSource, Interval};
         let now = now_ms();
         let last_hour = now.div_euclid(HOUR_MS) * HOUR_MS - HOUR_MS;
-        let app = Router::new().route("/klines", get(move |Query(query): Query<HashMap<String, String>>| async move {
-            assert_eq!(query["interval"], "1h");
-            assert_eq!(query["startTime"], last_hour.to_string());
-            Json(vec![hourly_bar(last_hour, 104.0, 100.0)])
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let binance = Arc::new(Binance::with_test_rest_endpoint(&format!("http://{}", listener.local_addr().unwrap())));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let binance = Arc::new(Binance::with_test_rest_endpoint("http://127.0.0.1:1"));
+        let candles = Arc::new(CandleStore::open(std::path::Path::new(":memory:")).unwrap());
+        candles.save(&[(Interval::Hour, "BTCUSDT".into(), Candle {
+            open_time: last_hour, open: 102.0, high: 104.0, low: 100.0, close: 101.0,
+        })], now, CandleSource::Rest).unwrap();
         let store = Arc::new(Store::open_memory().unwrap());
         let (_stop, stopped) = watch::channel(false);
         let evaluator = Evaluator {
@@ -670,18 +738,23 @@ mod tests {
             trader: Arc::new(Trader::new(crate::trading::Settings::from_lookup(|_| None), store.clone(), binance)),
             stop: stopped,
             slots: Semaphore::new(1),
+            candles: Some(candles),
         };
         let mut rule = Rule { enabled: true, ..Rule::default() };
         rule.continuation.lookback_hours = 1;
         store.save_rule(rule).unwrap();
         assert!(store.heartbeat("owner", "connected", now).unwrap());
-        for (id, onboard_at, total) in [("complete", 0, 100), ("missing-history", now, 0)] {
+        for (id, symbol, onboard_at, total, reason) in [
+            ("complete", "BTCUSDT", 0, 100, None),
+            ("missing-history", "BTCUSDT", now, 0, Some("insufficient-listing-history")),
+            ("incomplete-cache", "ETHUSDT", 0, 0, Some("incomplete-minute-candle-cache")),
+        ] {
             assert!(store.confirm(id, &json!({"symbol":"BTCUSDT","roundId":id,"time":now,
                 "continuation":{"status":"pending"}}), rule, "owner", 0, now).unwrap());
             let (publish, state) = watch::channel(None);
             evaluator.evaluate(Evaluation {
                 id: id.into(), round_id: id.into(),
-                contract: Contract { id: "BTCUSDT".into(), base: "BTC".into(), quote: "USDT".into(),
+                contract: Contract { id: symbol.into(), base: symbol.trim_end_matches("USDT").into(), quote: "USDT".into(),
                     kind: "swap".into(), onboard_at },
                 trigger_time: now, first_trigger_time: now, rule, owner: "owner".into(), version: 0, level: 1,
                 source: MarketStateSource::First { baseline_percent: 4.0, publish },
@@ -693,12 +766,10 @@ mod tests {
             assert_eq!(result["score"]["total"], total);
             assert_eq!(result["score"]["priceMaxPoints"], 100);
             assert_eq!(result["metrics"].as_object().unwrap().len(), 1);
-            if total == 100 {
-                assert_eq!(saved["marketState"]["points"], 100);
-            } else {
-                assert_eq!(saved["marketStateIssue"]["reason"], "insufficient-listing-history");
+            match reason {
+                None => assert_eq!(saved["marketState"]["points"], 100),
+                Some(reason) => assert_eq!(saved["marketStateIssue"]["reason"], reason),
             }
         }
-        server.abort();
     }
 }

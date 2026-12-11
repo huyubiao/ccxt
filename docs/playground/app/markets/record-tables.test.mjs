@@ -273,6 +273,25 @@ test("a rejected demo IOC shows the same reason in the trade record and first-al
   assert.match(unfilledDetails, /<dt>结束时间<\/dt>/);
 });
 
+test("a drawdown pause shows the deadline and the reason, including upgrades after a filled entry", () => {
+  const pausedUntil = Date.parse("2026-12-10T18:00:00+08:00");
+  const error = "近期跌幅触发保护，已暂停该币自动开仓。";
+  const row = {
+    symbol: "SOLUSDT", roundId: "round",
+    continuation: { status: "evaluated" },
+    openingOrder: { status: "drawdown-paused", pausedUntil, error },
+  };
+  const trade = {
+    symbol: row.symbol, roundId: row.roundId, strategy: { id: "market-spike" },
+    orders: [{ kind: "entry", status: "filled", amount: 1, execution: { filled: 1 } }],
+  };
+  for (const html of [renderAlertScore(row), renderAlertScore({ ...row, observationMinutes: 15 }, [trade])]) {
+    assertScoreMetric(html, "结果", "跌幅保护 · 已暂停开仓");
+    assertScoreMetric(html, "原因", error);
+    assert.match(html, /<dt>暂停至<\/dt><dd><time dateTime="2026-12-10T10:00:00.000Z">/);
+  }
+});
+
 test("order details explain a failed protection order after a filled entry", () => {
   const trade = {
     strategy: { name: "异动上涨监控策略" }, status: "closed", side: "long", mode: "live", closedAt: 5000,
@@ -283,8 +302,7 @@ test("order details explain a failed protection order after a filled entry", () 
   };
   const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
   assert.match(details, /<dt>平仓时间<\/dt>/);
-  assert.match(details, /止损 卖 触发价 99 · 失败 · 提交时标记价已满足触发条件，币安拒绝挂单/);
-  assert.match(details, /原始错误 Order would immediately trigger\.（-2021）/);
+  assert.match(details, /<dt>止损<\/dt><dd>触发价 99 · 失败 · 提交时标记价已满足触发条件，币安拒绝挂单/);
 });
 
 test("a historical lost breakout keeps its reason and hides retired score components", () => {
@@ -443,6 +461,94 @@ test("an addition contributes to entry price, fees and PnL on the original trade
   assert.equal(execution.entryPrice, 98);
   assert.equal(execution.entryFee?.toFixed(3), "0.147");
   assert.equal(execution.netPnl?.toFixed(3), "35.688");
+});
+
+test("trade details display separate entry profits, the addition trigger and shared exit allocation", () => {
+  const trade = {
+    id: "trade", roundId: "round", strategy: { name: "异动上涨监控策略" }, mode: "demo", side: "long",
+    status: "closed", amount: 2, notional: 220, orders: [
+      { kind: "entry", status: "filled", execution: { filled: 1, quote: 100 } },
+      { kind: "add-entry", status: "filled", execution: { filled: 1, quote: 120 },
+        increaseTrigger: { score: 75, minimumScore: 60, alertLevel: 2, alertTime: 1000 } },
+      { kind: "exit", status: "filled", execution: { filled: 2, quote: 220 } },
+    ],
+  };
+  const details = (alerts = []) => renderToStaticMarkup(createElement(TradeDetails, { trade, alerts, execution: tradeExecution(trade) }));
+  const html = details();
+  assert.match(html, /逐笔开仓收益/);
+  assert.match(html, /首单.*\+9\.895.*第 1 次补仓.*-10\.115/);
+  assert.match(html, /长线走势评分 75 分（门槛 60 分） · 首报 2 级/);
+  assert.match(html, /整仓平仓成交额按各笔剩余数量比例分摊/);
+
+  delete trade.orders[1].increaseTrigger;
+  assert.match(details(), /历史记录缺少补仓触发评分/);
+  const alert = { roundId: "round", level: 1, time: 1000, openingOrder: { tradeId: "trade" },
+    continuation: { addition: true, score: { total: 68 }, target: 60 } };
+  assert.match(details([alert]), /长线走势评分 68 分（门槛 60 分） · 首报 1 级/);
+  assert.match(details([{ ...alert, roundId: "other" }]), /历史记录缺少补仓触发评分/);
+});
+
+test("order details group the first entry and addition by their exits and condense stop replacements", () => {
+  const fill = (filled, price) => ({ filled, quote: filled * price });
+  const spikeExit = { level: 1, triggerTime: 1000, stop: 0.001344, target: 0.00146 };
+  const stop = (entryIndex, amount, triggerPrice, exchangeId, executed = false) => ({
+    kind: "stop-loss", side: "sell", entryIndex, amount, triggerPrice, exchangeId,
+    status: executed ? "triggered" : "canceled", execution: executed ? fill(amount, 0.001414) : null,
+  });
+  const trade = {
+    strategy: { name: "异动上涨监控策略" }, mode: "demo", side: "long", status: "closed", lastSpikeLevel: 1,
+    amount: 33996, notional: 47.37936, orders: [
+      { kind: "entry", side: "buy", amount: 14124, spikeExit, status: "filled", exchangeId: "310736528",
+        execution: fill(14124, 0.001416) },
+      stop(0, 14124, 0.001344, "1000000322274789"),
+      { kind: "limit-exit", entryIndex: 0, side: "sell", amount: 4237, limitPrice: 0.00146, status: "canceled",
+        exchangeId: "310736535" },
+      { kind: "add-entry", side: "buy", amount: 19872, spikeExit, status: "filled", exchangeId: "310736598",
+        execution: fill(19872, 0.001378) },
+      stop(3, 19872, 0.001344, "1000000322274883"),
+      { kind: "limit-exit", entryIndex: 3, side: "sell", amount: 5961, limitPrice: 0.001421,
+        status: "filled", exchangeId: "310736955", execution: fill(5961, 0.001421) },
+      stop(3, 13911, 0.001344, "1000000322278526"),
+      stop(0, 14124, 0.001367, "1000000322278637"),
+      stop(3, 13911, 0.001367, "1000000322278646"),
+      stop(0, 14124, 0.001418, "1000000322279166", true),
+      stop(3, 13911, 0.001418, "1000000322279170", true),
+    ],
+  };
+  const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  const [first, addition] = details.split("第 1 次补仓");
+  assert.match(first, /首单.*14,124.*0\.001416/);
+  assert.match(first, /止损平仓.*成交 14,124.*均价 0\.001414.*触发价 0\.001418/);
+  assert.match(first, /分批止盈.*4,237.*已撤销，未见成交/);
+  assert.match(addition, /分批止盈.*成交 5,961.*均价 0\.001421/);
+  assert.match(addition, /止损平仓.*成交 13,911.*均价 0\.001414.*触发价 0\.001418/);
+  assert.equal((details.match(/0\.001344 → 0\.001367 → 0\.001418/g) ?? []).length, 2);
+  assert.doesNotMatch(details, /订单号|订单流水|310736|100000032227/);
+  assert.doesNotMatch(first, /累计平仓/);
+  assert.match(addition, /累计平仓.*19,872/);
+});
+
+test("a triggered stop with pending fills is visible without implying that it closed the position", () => {
+  const trade = {
+    strategy: { name: "异动上涨监控策略" }, mode: "demo", side: "long", status: "closing", orders: [
+      { kind: "entry", status: "filled", execution: { filled: 1, quote: 100 } },
+      { kind: "stop-loss", status: "placed", triggerPrice: 99, stopTriggered: true, entryIndex: 0, amount: 1 },
+    ],
+  };
+  const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.match(details, /止损.*已触发，成交待核对/);
+  assert.doesNotMatch(details, /止损平仓|已平仓/);
+});
+
+test("the concise order details retain the reason for a rejected addition", () => {
+  const trade = {
+    strategy: { name: "异动上涨监控策略" }, mode: "demo", side: "long", status: "open", orders: [
+      { kind: "entry", status: "filled", execution: { filled: 1, quote: 100 } },
+      { kind: "add-entry", status: "failed", amount: 2, limitPrice: 102, error: "Invalid symbol status.（-1122）" },
+    ],
+  };
+  const details = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.match(details, /第 1 次补仓.*失败.*计划开仓.*2 · 限价 102.*这个合约当前的交易状态不允许下单/);
 });
 
 test("trade records limit each page while preserving cross-page select all", () => {

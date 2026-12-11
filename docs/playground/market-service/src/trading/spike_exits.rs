@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use futures::{stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -14,8 +15,63 @@ use super::{
     BinanceusdmCore, ExchangeValue, SpikeExitPlan, Trade, TradeResult, Trader, TradingClient,
 };
 
-const TAKE_PROFIT_SHARE: f64 = 0.30;
+const LEGACY_TAKE_PROFIT_SHARE: f64 = 0.30;
+const TAKE_PROFIT_SHARE: f64 = 0.20;
+const TREND_SHARE: f64 = 0.40;
+const MINUTE_MS: i64 = 60_000;
+const MARK_PAGE_SIZE: i64 = 99;
 const AGGREGATE_PAGE_SIZE: usize = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SpikeSplit {
+    take_profit: f64,
+    trend: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SpikeTrend {
+    next_minute: i64,
+    highest_close: Option<f64>,
+    drawdown_percent: f64,
+}
+
+impl SpikeTrend {
+    pub(super) fn new(opened_at: i64, drawdown_percent: f64) -> Self {
+        Self { next_minute: opened_at.div_euclid(MINUTE_MS) * MINUTE_MS, highest_close: None, drawdown_percent }
+    }
+
+    fn due_end(self, now: i64) -> Option<i64> {
+        let closed_before = (now - 1_000).div_euclid(MINUTE_MS) * MINUTE_MS;
+        let end = closed_before.min(self.next_minute + MARK_PAGE_SIZE * MINUTE_MS);
+        (end > self.next_minute).then_some(end)
+    }
+
+    fn with_page(self, end: i64, rows: &[Vec<Value>]) -> TradeResult<Self> {
+        if rows.len() as i64 != (end - self.next_minute) / MINUTE_MS {
+            return Err("已收盘标记价分钟线有缺口。".into());
+        }
+        let mut next = self;
+        for row in rows {
+            if row.first().and_then(Value::as_i64) != Some(next.next_minute)
+                || row.get(6).and_then(Value::as_i64) != Some(next.next_minute + MINUTE_MS - 1)
+            {
+                return Err("标记价分钟线时间不连续。".into());
+            }
+            let close = row.get(4).and_then(number).filter(|price| price.is_finite() && *price > 0.0)
+                .ok_or("标记价分钟线缺少有效收盘价。")?;
+            next.highest_close = Some(next.highest_close.map_or(close, |highest| highest.max(close)));
+            next.next_minute += MINUTE_MS;
+        }
+        Ok(next)
+    }
+
+    fn candidate(self) -> Option<f64> {
+        let target = self.highest_close? * (1.0 - self.drawdown_percent / 100.0);
+        (target.is_finite() && target > 0.0).then_some(target)
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct WindowPrices {
@@ -67,13 +123,24 @@ async fn window_prices(binance: &Binance, symbol: &str, end: i64) -> TradeResult
 }
 
 pub(super) async fn supervise(trader: &Trader, mut stop: watch::Receiver<bool>) {
-    while !*stop.borrow() {
-        trader.check_spike_windows().await;
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-            _ = stop.changed() => {},
+    let mut trend_stop = stop.clone();
+    tokio::join!(async {
+        while !*stop.borrow() {
+            trader.check_spike_windows().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = stop.changed() => {},
+            }
         }
-    }
+    }, async {
+        while !*trend_stop.borrow() {
+            trader.check_spike_trends().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = trend_stop.changed() => {},
+            }
+        }
+    });
 }
 
 pub(super) fn check_initial_stop(
@@ -142,6 +209,28 @@ fn split_take_profit(market: &Value, filled: f64, target: f64, price: f64, share
         .then_some(amount)
 }
 
+fn split_spike_batch(market: &Value, filled: f64, target: f64, mark: f64) -> SpikeSplit {
+    fn trend_quantity(market: &Value, filled: f64, take_profit: f64, mark: f64) -> Option<f64> {
+        let market_lot = market["info"]["filters"].as_array()?.iter()
+            .find(|rule| rule["filterType"] == "MARKET_LOT_SIZE")?;
+        let step = number(&market_lot["stepSize"])?.max(number(&market["precision"]["amount"])?);
+        if step <= 0.0 {
+            return None;
+        }
+        let trend = floor_to_step(filled * TREND_SHARE, step);
+        let ladder = filled - take_profit - trend;
+        let min = number(&market_lot["minQty"])?;
+        let max = number(&market_lot["maxQty"])?;
+        let min_cost = number(&market["limits"]["cost"]["min"])?;
+        let valid = |amount: f64| amount + step * 1e-6 >= min && amount <= max
+            && amount > 0.0 && amount * mark >= min_cost;
+        (valid(trend) && valid(ladder) && valid(filled - trend)).then_some(trend)
+    }
+    let take_profit = split_take_profit(market, filled, target, mark, TAKE_PROFIT_SHARE).unwrap_or(0.0);
+    let trend = trend_quantity(market, filled, take_profit, mark).unwrap_or(0.0);
+    SpikeSplit { take_profit, trend }
+}
+
 fn raised_stop(current: f64, candidate: f64, mark: f64) -> f64 {
     if candidate > current && candidate < mark {
         candidate
@@ -151,6 +240,64 @@ fn raised_stop(current: f64, candidate: f64, mark: f64) -> f64 {
 }
 
 impl Trader {
+    async fn check_spike_trends(&self) {
+        let Ok(active) = self.store.active_trades() else { return; };
+        let now = now_ms();
+        let due = active.into_iter().filter(|row| row["status"] == "open" && row["spikeTrend"].is_object())
+            .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
+            .filter_map(|trade| {
+                let trend = trade.spike_trend?;
+                let end = trend.due_end(now)?;
+                let active = trade.orders.iter().enumerate()
+                    .any(|(i, _)| trade.spike_remaining(i, true) > 1e-10);
+                active.then_some((trade, trend, end))
+            });
+        stream::iter(due).for_each_concurrent(4, |(trade, trend, end)| async move {
+            let request = self.market_data.get::<Vec<Vec<Value>>>(Endpoint::MarkKlines, json!({
+                "symbol":trade.symbol, "interval":"1m", "startTime":trend.next_minute,
+                "endTime":end - 1, "limit":(end - trend.next_minute) / MINUTE_MS,
+            }));
+            let trace = SpikeTrace::new(&trade.symbol, end);
+            let result = async {
+                let rows = tokio::time::timeout(Duration::from_secs(5), request).await
+                    .map_err(|_| "标记价分钟线查询超时。".to_owned())?.map_err(|error| error.reason())?;
+                let next = trend.with_page(end, &rows)?;
+                self.apply_spike_trend(&trade, trend, next).await
+            }.await;
+            if let Err(error) = result {
+                trace.event("spike_trend_window", "failed", json!({"error":error}));
+            }
+        }).await;
+    }
+
+    async fn apply_spike_trend(&self, snapshot: &Trade, previous: SpikeTrend, next: SpikeTrend) -> TradeResult<()> {
+        let _symbol = self.symbol_lock(&snapshot.symbol).lock_owned().await;
+        let _operation = self.begin_trade_operation(&snapshot.id)?;
+        let mut trade = self.load(&snapshot.id)?;
+        if trade.status != "open" || trade.spike_trend != Some(previous) {
+            return Ok(());
+        }
+        let account = self.account.read().await;
+        if trade.mode != account.settings.mode || !account.matches_key(trade.account_fingerprint.as_deref()) {
+            return Ok(());
+        }
+        let Some(exchange) = &account.exchange else { return Ok(()); };
+        trade.spike_trend = Some(next);
+        self.save(&trade)?;
+        if next.highest_close == previous.highest_close {
+            return Ok(());
+        }
+        let mut core = exchange.lock().await;
+        self.reconcile_round_increase(&mut core, &mut trade).await?;
+        if trade.status == "open" {
+            self.refresh_pending_exits(&mut core, &mut trade).await;
+            if owns_position(&trade, trade_position(&mut core, &trade).await?) {
+                self.setup_spike_exits(&mut core, &mut trade, None).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn check_spike_windows(&self) {
         let Ok(active) = self.store.active_trades() else { return; };
         let now = now_ms();
@@ -158,6 +305,10 @@ impl Trader {
             .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
             .filter_map(|trade| {
                 let trailing = self.spike_window_state(&trade)?;
+                if trade.spike_trend.is_some() && !trade.orders.iter().enumerate()
+                    .any(|(i, _)| trade.spike_remaining(i, false) > 1e-10) {
+                    return None;
+                }
                 Some((trade, trailing, trailing.due_window(now)?))
             });
         stream::iter(due).for_each_concurrent(4, |(trade, trailing, end)| async move {
@@ -194,7 +345,7 @@ impl Trader {
     async fn apply_spike_window(
         &self, id: &str, trailing: SpikeTrailing, end: i64, candidate: Option<f64>,
     ) -> TradeResult<()> {
-        let _operation = self.operations.lock().await;
+        let _symbol = self.symbol_lock(&self.load(id)?.symbol).lock_owned().await;
         let _trade_operation = self.begin_trade_operation(id)?;
         let mut trade = self.load(id)?;
         if trade.status != "open" || self.spike_window_state(&trade) != Some(trailing)
@@ -257,16 +408,8 @@ impl Trader {
             .ok_or("无法读取合约数量步长。")?;
         let lift = trade.spike_trailing.and_then(|trailing| trailing.pending_stop)
             .filter(|_| only_entry.is_none());
-        let position_side = trade.side.position_side();
-        let side = trade.side.exit();
-        if trade.orders.iter().enumerate().any(|(index, order)| {
-            order.spike_exit.is_some()
-                && order.execution.as_ref().is_some_and(|execution| {
-                    trade.spike_exited(index) - execution.filled >= step / 2.0
-                })
-        }) {
-            return Err("有一批实际平仓数量超过原成交数量，需核对剩余仓位。".into());
-        }
+        let trend_lift = trade.spike_trend.and_then(SpikeTrend::candidate)
+            .map(|price| round_stop(&core.core, &trade.unified_symbol, price)).transpose()?;
         let entries = only_entry.map_or(0..trade.orders.len(), |index| index..index + 1);
         for entry_index in entries {
             let entry = &trade.orders[entry_index];
@@ -279,142 +422,47 @@ impl Trader {
             } else {
                 plan.target
             };
-            let matches_batch = |order: &super::TradeOrder| order.entry_index == Some(entry_index);
-            let stops: Vec<_> = trade
-                .orders
-                .iter()
-                .enumerate()
-                .filter(|(_, order)| matches_batch(order) && working(order, Some(STOP_LOSS)))
-                .map(|(index, _)| index)
-                .collect();
-            for &index in &stops {
-                if trade.orders[index].exchange_id.is_none() {
-                    self.sync_exit(core, trade, index, false).await?;
-                }
-            }
-            let stops: Vec<_> = stops
-                .into_iter()
-                .filter(|&index| working(&trade.orders[index], None))
-                .collect();
-            let stopped = trade.orders.iter().any(|order| {
-                matches_batch(order) && order.kind == STOP_LOSS && order.spike_stop_triggered()
-            });
-            let at_stop = stops.iter().any(|&index| {
-                trade.orders[index]
-                    .trigger_price
-                    .is_some_and(|price| (mark - price) * trade.side.sign() <= 0.0)
-            });
-            let remaining_quantity = |trade: &Trade| {
-                floor_to_step((execution.filled - trade.spike_exited(entry_index)).max(0.0), step)
-            };
-            if stopped || at_stop || remaining_quantity(trade) == 0.0 {
-                self.cancel_spike_profit(core, trade, entry_index).await?;
-            }
-            // Once the exchange is executing the stop, let its child finish before replacing it.
-            if at_stop || stops.iter().any(|&index| trade.orders[index].spike_stop_triggered()) {
-                continue;
-            }
-            let remaining = remaining_quantity(trade);
-            if remaining == 0.0 {
-                for index in stops {
-                    self.sync_exit(core, trade, index, true).await?;
-                }
-                continue;
-            }
-            let initial = round_stop(&core.core, &trade.unified_symbol, plan.stop)?;
-            let current = trade
-                .orders
-                .iter()
-                .rev()
-                .find(|order| {
-                    matches_batch(order) && order.kind == STOP_LOSS && order.exchange_id.is_some()
-                })
-                .and_then(|order| order.trigger_price)
-                .unwrap_or(initial);
-            let price = lift.map_or(current, |candidate| raised_stop(current, candidate, mark));
-            let existing = stops.iter().copied().find(|&index| {
-                let order = &trade.orders[index];
-                order.exchange_id.is_some()
-                    && order.trigger_price == Some(price)
-                    && (order.amount - remaining).abs() < step / 2.0
-                    && order.execution.is_none()
-            });
-            if existing.is_none() {
-                for &index in &stops {
-                    if trade.orders[index].amount > remaining + step / 2.0 {
-                        self.sync_exit(core, trade, index, true).await?;
-                        if trade.orders[index].spike_stop_triggered() {
-                            self.cancel_spike_profit(core, trade, entry_index).await?;
-                            return Err("更新止损数量时原止损已触发，需重新核对仓位。".into());
-                        }
-                    }
-                }
-                if price >= mark {
-                    return Err("剩余仓位已到止损价，需执行市价保护。".into());
-                }
-                let params = json!({"stopLossPrice":price,"positionSide":position_side,"workingType":"MARK_PRICE","closePosition":false});
-                if let Err(error) = self
-                    .submit_exit(
-                        core,
-                        trade,
-                        STOP_LOSS,
-                        side,
-                        remaining,
-                        price,
-                        params,
-                        Some(entry_index),
-                    )
-                    .await
-                {
-                    let protected = stops.iter().any(|&index| {
-                        let order = &trade.orders[index];
-                        working(order, None)
-                            && order.exchange_id.is_some()
-                            && (order.amount - remaining).abs() < step / 2.0
-                    });
-                    if protected && price > current {
-                        trade.error = Some(format!("上移止损失败，继续使用原止损：{error}"));
-                        self.save(trade)?;
-                        continue;
-                    }
-                    return Err(error);
-                }
-                trade.stop_loss = Some(price);
-            }
-            for index in stops.into_iter().filter(|index| Some(*index) != existing) {
-                if working(&trade.orders[index], None) {
-                    self.sync_exit(core, trade, index, true).await?;
-                }
-            }
             let target = if fill_based_target {
                 align_price(&core.core, &trade.unified_symbol, profit_price, true)?
             } else {
                 normalized_price(&core.core, &trade.unified_symbol, profit_price)?
             };
-            let last_limit = trade
-                .orders
-                .iter()
-                .rev()
-                .find(|order| matches_batch(order) && order.kind == LIMIT_EXIT);
+            if trade.spike_trend.is_some() && entry.spike_split.is_none() {
+                let split = split_spike_batch(&market, execution.filled, target, mark);
+                trade.orders[entry_index].spike_split = Some(split);
+                self.save(trade)?;
+            }
+            let split = trade.orders[entry_index].spike_split;
+            if [false, true].into_iter().any(|trend| trade.spike_remaining(entry_index, trend) < -step / 2.0) {
+                return Err("分仓实际平仓数量超过分配数量，需重新核对仓位。".into());
+            }
+
+            let (ladder_stop, may_take_profit) = self.sync_spike_stop_group(
+                core, trade, entry_index, false, plan.stop, lift, mark, step,
+            ).await?;
+            if let Some(price) = ladder_stop {
+                trade.stop_loss = Some(trade.stop_loss.map_or(price, |stop| stop.max(price)));
+            }
+            if split.is_some_and(|split| split.trend > 0.0) {
+                let trend_initial = trade.orders[0].spike_exit.map_or(plan.stop, |first| first.stop);
+                self.sync_spike_stop_group(
+                    core, trade, entry_index, true, trend_initial, trend_lift, mark, step,
+                ).await?;
+            }
+
+            let last_limit = trade.orders.iter().rev()
+                .find(|order| order.entry_index == Some(entry_index) && order.kind == LIMIT_EXIT);
             let should_place = last_limit
                 .is_none_or(|order| order.status == "failed" && now_ms() - order.time >= 10_000);
-            if !stopped && target > execution.average() && should_place {
-                if let Some(amount) = split_take_profit(&market, execution.filled, target, mark, TAKE_PROFIT_SHARE)
-                    .filter(|amount| *amount <= remaining)
-                {
-                    let params = json!({"positionSide":position_side,"timeInForce":"GTC"});
-                    match self
-                        .submit_exit(
-                            core,
-                            trade,
-                            LIMIT_EXIT,
-                            side,
-                            amount,
-                            target,
-                            params,
-                            Some(entry_index),
-                        )
-                        .await
+            if may_take_profit && target > execution.average() && should_place {
+                let amount = match split {
+                    Some(split) => Some(split.take_profit).filter(|amount| *amount > 0.0),
+                    None => split_take_profit(&market, execution.filled, target, mark, LEGACY_TAKE_PROFIT_SHARE),
+                };
+                if let Some(amount) = amount.filter(|amount| *amount <= trade.spike_remaining(entry_index, false)) {
+                    let params = json!({"positionSide":trade.side.position_side(),"timeInForce":"GTC"});
+                    match self.submit_exit(core, trade, LIMIT_EXIT, trade.side.exit(), amount,
+                        target, params, Some(entry_index), false).await
                     {
                         Ok(()) => trade.take_profit = Some(target),
                         Err(error) => trade.error = Some(format!("分批止盈挂单待核对：{error}")),
@@ -428,6 +476,105 @@ impl Trader {
         trade.pending_limit_exit_percent = None;
         self.save(trade)
     }
+
+    async fn sync_spike_stop_group(
+        &self, core: &mut TradingClient, trade: &mut Trade, entry_index: usize, trend: bool,
+        initial: f64, lift: Option<f64>, mark: f64, step: f64,
+    ) -> TradeResult<(Option<f64>, bool)> {
+        let matches_group = |order: &super::TradeOrder| {
+            order.entry_index == Some(entry_index) && order.spike_trend_stop == trend && order.kind == STOP_LOSS
+        };
+        let stops: Vec<_> = trade.orders.iter().enumerate()
+            .filter(|(_, order)| matches_group(order) && working(order, None))
+            .map(|(index, _)| index).collect();
+        for &index in &stops {
+            if trade.orders[index].exchange_id.is_none() {
+                self.sync_exit(core, trade, index, false).await?;
+            }
+        }
+        let stops: Vec<_> = stops.into_iter().filter(|&index| working(&trade.orders[index], None)).collect();
+        let stopped = trade.orders.iter().any(|order| matches_group(order) && order.spike_stop_triggered());
+        let at_stop = stops.iter().any(|&index| trade.orders[index].trigger_price.is_some_and(|price| mark <= price));
+        if !trend && (stopped || at_stop || trade.spike_remaining(entry_index, false) < step / 2.0) {
+            self.cancel_spike_profit(core, trade, entry_index).await?;
+        }
+        let remaining = floor_to_step(trade.spike_remaining(entry_index, trend).max(0.0), step);
+        if at_stop || stops.iter().any(|&index| trade.orders[index].spike_stop_triggered()) {
+            // The exchange is executing a stop. Reconcile the child before replacing anything.
+            return Ok((None, false));
+        }
+        if remaining == 0.0 {
+            for index in stops {
+                self.sync_exit(core, trade, index, true).await?;
+            }
+            return Ok((None, false));
+        }
+        let initial = round_stop(&core.core, &trade.unified_symbol, initial)?;
+        let current = trade.orders.iter().rev()
+            .find(|order| matches_group(order) && order.exchange_id.is_some())
+            .and_then(|order| order.trigger_price)
+            .unwrap_or(initial).max(initial);
+        let price = lift.map_or(current, |candidate| raised_stop(current, candidate, mark));
+        let existing = stops.iter().copied().find(|&index| {
+            let order = &trade.orders[index];
+            order.exchange_id.is_some() && order.trigger_price == Some(price)
+                && (order.amount - remaining).abs() < step / 2.0 && order.execution.is_none()
+        });
+        if price >= mark {
+            return Err("该仓位已到止损价，需执行市价保护。".into());
+        }
+        let mut stale = Vec::new();
+        for index in stops.into_iter().filter(|index| Some(*index) != existing) {
+            // Split exits share one Binance position. Cancel the old stop first so it
+            // cannot race its replacement and consume the other tranche.
+            if trade.spike_trend.is_some() || trade.orders[index].amount > remaining + step / 2.0 {
+                let cancellation = self.sync_exit(core, trade, index, true).await;
+                if trade.orders[index].spike_stop_triggered() {
+                    if !trend {
+                        self.cancel_spike_profit(core, trade, entry_index).await?;
+                    }
+                    return Ok((None, false));
+                }
+                cancellation?;
+            } else {
+                stale.push(index);
+            }
+        }
+        if existing.is_none() {
+            if let Err(error) = self.place_spike_stop(core, trade, entry_index, trend, remaining, price).await {
+                let still_protected = stale.iter().any(|&index| {
+                    let order = &trade.orders[index];
+                    working(order, None) && order.exchange_id.is_some()
+                        && (order.amount - remaining).abs() < step / 2.0
+                });
+                let rejected = trade.orders.last().is_some_and(|order| {
+                    matches_group(order) && matches!(order.status.as_str(), "failed" | "canceled")
+                });
+                if price > current && (still_protected || (trade.spike_trend.is_some() && rejected
+                    && self.place_spike_stop(core, trade, entry_index, trend, remaining, current).await.is_ok()))
+                {
+                    trade.error = Some(format!("上移止损失败，继续使用原止损：{error}"));
+                    self.save(trade)?;
+                    return Ok((Some(current), false));
+                }
+                return Err(error);
+            }
+        }
+        for index in stale {
+            self.sync_exit(core, trade, index, true).await?;
+        }
+        Ok((Some(price), !stopped))
+    }
+
+    async fn place_spike_stop(
+        &self, core: &mut TradingClient, trade: &mut Trade, entry_index: usize, trend: bool,
+        quantity: f64, price: f64,
+    ) -> TradeResult<()> {
+        let params = json!({"stopLossPrice":price,"positionSide":trade.side.position_side(),
+            "workingType":"MARK_PRICE","closePosition":false});
+        self.submit_exit(core, trade, STOP_LOSS, trade.side.exit(), quantity, price,
+            params, Some(entry_index), trend).await
+    }
 }
 
 impl Trade {
@@ -435,13 +582,12 @@ impl Trade {
         let mut active = 0;
         let mut protected = 0;
         let mut pending = false;
-        for (index, order) in self.orders.iter().enumerate() {
-            let Some(execution) = order.execution.as_ref().filter(|_| order.spike_exit.is_some()) else { continue; };
-            let remaining = floor_to_step((execution.filled - self.spike_exited(index)).max(0.0), step);
+        for index in 0..self.orders.len() {
+            let remaining = floor_to_step(self.spike_remaining(index, false).max(0.0), step);
             if remaining == 0.0 { continue; }
             active += 1;
             for stop in self.orders.iter().filter(|stop| {
-                stop.entry_index == Some(index) && working(stop, Some(STOP_LOSS))
+                stop.entry_index == Some(index) && !stop.spike_trend_stop && working(stop, Some(STOP_LOSS))
                     && stop.trigger_price == Some(target) && (stop.amount - remaining).abs() < step / 2.0
                     && !stop.spike_stop_triggered()
             }) {
@@ -462,12 +608,19 @@ impl Trade {
         }
     }
 
-    fn spike_exited(&self, entry_index: usize) -> f64 {
-        self.orders
+    fn spike_remaining(&self, entry_index: usize, trend: bool) -> f64 {
+        let entry = &self.orders[entry_index];
+        let Some(execution) = entry.execution.as_ref().filter(|_| entry.spike_exit.is_some()) else {
+            return 0.0;
+        };
+        let trend_quantity = entry.spike_split.map_or(0.0, |split| split.trend);
+        let assigned = if trend { trend_quantity } else { execution.filled - trend_quantity };
+        let exited: f64 = self.orders
             .iter()
-            .filter(|order| order.entry_index == Some(entry_index))
+            .filter(|order| order.entry_index == Some(entry_index) && order.spike_trend_stop == trend)
             .map(super::TradeOrder::filled_amount)
-            .sum()
+            .sum();
+        assigned - exited
     }
 
     pub(super) fn spike_stops_cover_remaining(&self) -> bool {
@@ -482,19 +635,20 @@ impl Trade {
         let Some(execution) = self.orders.get(index).and_then(|order| order.execution.as_ref()) else {
             return false;
         };
-        let remaining = execution.filled - self.spike_exited(index);
-        let mut stops = self.orders.iter().filter(|order| {
-            order.entry_index == Some(index)
-                && working(order, Some(STOP_LOSS))
-                && order.exchange_id.is_some()
-                && order.execution.is_none()
-        });
-        if remaining.abs() <= execution.filled * 1e-8 {
-            stops.next().is_none()
-        } else {
-            stops.next().is_some_and(|stop| (stop.amount - remaining).abs() <= execution.filled * 1e-8)
-                && stops.next().is_none()
-        }
+        let tolerance = execution.filled * 1e-8;
+        [false, true].into_iter().all(|trend| {
+            let remaining = self.spike_remaining(index, trend);
+            let mut stops = self.orders.iter().filter(|order| {
+                order.entry_index == Some(index) && order.spike_trend_stop == trend
+                    && working(order, Some(STOP_LOSS))
+            });
+            match (stops.next(), stops.next()) {
+                (None, None) => remaining.abs() <= tolerance,
+                (Some(stop), None) => remaining > tolerance && (stop.amount - remaining).abs() <= tolerance
+                    && stop.exchange_id.is_some() && !stop.spike_stop_triggered(),
+                _ => false,
+            }
+        })
     }
 }
 
@@ -561,6 +715,143 @@ mod tests {
     }
 
     #[test]
+    fn mark_trailing_uses_closed_prices_and_recovers_after_a_gap() {
+        let candle = |start: i64, high, close| {
+            json!([start,"100",high,"95",close,"0",start+59_999]).as_array().unwrap().clone()
+        };
+        let initial = SpikeTrend::new(61_345, 5.0);
+        assert_eq!(initial.due_end(120_999), None);
+        assert_eq!(initial.due_end(121_000), Some(120_000));
+        let rising = initial.with_page(180_000, &[
+            candle(60_000, "125", "105"), candle(120_000, "115", "110"),
+        ]).unwrap();
+        assert_eq!(rising.highest_close, Some(110.0));
+        assert_eq!(rising.candidate(), Some(104.5));
+        assert!(rising.with_page(300_000, &[candle(240_000, "125", "115")]).is_err());
+        let restored: SpikeTrend = serde_json::from_value(serde_json::to_value(rising).unwrap()).unwrap();
+        let lower = restored.with_page(240_000, &[candle(180_000, "121", "107")]).unwrap();
+        assert_eq!(lower.candidate(), Some(104.5));
+        let higher = lower.with_page(300_000, &[candle(240_000, "125", "120")]).unwrap();
+        assert_eq!(higher.candidate(), Some(114.0));
+    }
+
+    #[test]
+    fn split_handles_quantity_steps_and_minimum_notional() {
+        let market = json!({"precision":{"amount":0.01},"limits":{"cost":{"min":5}},"info":{"filters":[
+            {"filterType":"LOT_SIZE","stepSize":"0.01","minQty":"0.01","maxQty":"100"},
+            {"filterType":"MARKET_LOT_SIZE","stepSize":"0.01","minQty":"0.01","maxQty":"100"}
+        ]}});
+        assert_eq!(split_spike_batch(&market, 1.03, 105.0, 100.0), SpikeSplit { take_profit: 0.20, trend: 0.41 });
+        assert_eq!(split_spike_batch(&market, 0.20, 105.0, 100.0), SpikeSplit { take_profit: 0.0, trend: 0.08 });
+        assert_eq!(split_spike_batch(&market, 0.10, 105.0, 100.0), SpikeSplit::default());
+    }
+
+    #[tokio::test]
+    async fn split_exit_orders_keep_the_trend_stop_independent_of_profit_fills() {
+        use crate::store::Store;
+        use axum::{extract::Request, http::Method, Json, Router};
+        use ccxt_pro::exchange_generated::ExchangeBase;
+        use std::sync::{Arc, Mutex};
+        use super::super::{order_record, AccountConfig, Execution, Settings};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let app = Router::new().fallback(move |request: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let method = request.method().clone();
+                let uri = request.uri().clone();
+                let body = axum::body::to_bytes(request.into_body(), 8192).await.unwrap();
+                let body = std::str::from_utf8(&body).unwrap();
+                let response = match (method, uri.path()) {
+                    (Method::GET, "/time") => json!({"serverTime":crate::clock::system_time_ms()}),
+                    (Method::GET, "/premiumIndex") => json!({"markPrice":"120"}),
+                    (Method::POST, "/algoOrder") => {
+                        let field = |key: &str| body.split('&').filter_map(|part| part.split_once('='))
+                            .find(|&(name, _)| name == key).unwrap().1.to_owned();
+                        let (qty, price) = (field("quantity"), field("triggerPrice"));
+                        assert_eq!(field("workingType"), "MARK_PRICE");
+                        let mut log = log.lock().unwrap();
+                        log.push(format!("stop {qty} @ {price}"));
+                        json!({"algoId":100 + log.len(),"algoStatus":"NEW","symbol":"BTCUSDT","side":"SELL",
+                            "positionSide":"LONG","orderType":"STOP_MARKET","quantity":qty,"triggerPrice":price})
+                    }
+                    (Method::DELETE, "/algoOrder") => {
+                        let params = uri.query().filter(|query| query.contains("algoId=")).unwrap_or(body);
+                        let id = params.split('&').find_map(|part| part.strip_prefix("algoId=")).unwrap();
+                        log.lock().unwrap().push(format!("cancel {id}"));
+                        json!({"code":"200"})
+                    }
+                    (Method::POST, "/order") => {
+                        assert!(body.split('&').any(|field| field == "quantity=2"));
+                        assert!(body.split('&').any(|field| field == "price=104"));
+                        log.lock().unwrap().push("profit 2 @ 104".into());
+                        json!({"orderId":601,"status":"NEW","origQty":"2","executedQty":"0","symbol":"BTCUSDT",
+                            "side":"SELL","positionSide":"LONG","type":"LIMIT","price":"104"})
+                    }
+                    (method, path) => panic!("unexpected exchange request: {method} {path}"),
+                };
+                Json(response)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config: AccountConfig =
+            serde_json::from_value(json!({"mode":"demo","apiKey":"test","secret":"test"})).unwrap();
+        let trader = Trader::new(
+            Settings::from_account(&config), Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()),
+        );
+        let account = trader.account.read().await;
+        let mut core = account.exchange.as_ref().unwrap().lock().await;
+        core.core.urls = ExchangeValue::from_json(&json!({"api":{"fapiPrivate":url,"fapiPublic":url}}));
+        ExchangeBase::set_markets(&mut core.core, ExchangeValue::from_json(&json!([{
+            "id":"BTCUSDT","symbol":"BTC/USDT:USDT","base":"BTC","quote":"USDT","settle":"USDT",
+            "type":"swap","swap":true,"linear":true,"contract":true,
+            "precision":{"price":0.01,"amount":0.1},"limits":{"cost":{"min":5}},
+            "info":{"orderTypes":["LIMIT","STOP_MARKET"],"filters":[
+                {"filterType":"LOT_SIZE","stepSize":"0.1","minQty":"0.1","maxQty":"100"},
+                {"filterType":"MARKET_LOT_SIZE","stepSize":"0.1","minQty":"0.1","maxQty":"100"}
+            ]}
+        }])), &[]);
+        let mut trade: Trade = serde_json::from_value(json!({
+            "id":"split","strategy":{"id":"market-spike","name":"Market Spike"},"mode":"demo",
+            "symbol":"BTCUSDT","unifiedSymbol":"BTC/USDT:USDT","side":"long","hedged":true,
+            "amount":10,"notional":1000,"entryPrice":100,"leverage":1,"stopLossPercent":2,
+            "takeProfitPercent":4,"status":"open","openedAt":1000,"note":"","orders":[]
+        })).unwrap();
+        trade.spike_trend = Some(SpikeTrend::new(1000, 5.0));
+        let mut entry = order_record("entry", "buy", 10.0, None, &Value::Null, "filled");
+        entry.spike_exit = Some(SpikeExitPlan { level: 1, trigger_time: 1000, stop: 98.0, target: 104.0 });
+        entry.execution = Some(Execution { filled: 10.0, quote: 1000.0 });
+        trade.orders.push(entry);
+        trader.sync_spike_exits(&mut core, &mut trade, None).await.unwrap();
+        assert!(trade.spike_stops_cover_remaining());
+        assert_eq!(trade.orders[0].spike_split, Some(SpikeSplit { take_profit: 2.0, trend: 4.0 }));
+        trade.orders[3].reported_filled = Some(1.0);
+        trader.sync_spike_exits(&mut core, &mut trade, Some(0)).await.unwrap();
+        assert_eq!(trade.spike_remaining(0, false), 5.0);
+        assert_eq!(trade.spike_remaining(0, true), 4.0);
+        assert!(trade.spike_stops_cover_remaining());
+
+        trade.spike_trend.as_mut().unwrap().highest_close = Some(120.0);
+        trader.sync_spike_exits(&mut core, &mut trade, None).await.unwrap();
+        assert_eq!(trade.stop_loss, Some(98.0));
+        assert_eq!(trade.orders[5].trigger_price, Some(114.0));
+        assert!(trade.orders[5].spike_trend_stop);
+        trade.orders[5].status = "triggered".into();
+        trade.orders[5].execution = Some(Execution { filled: 4.0, quote: 456.0 });
+        trader.sync_spike_exits(&mut core, &mut trade, None).await.unwrap();
+        assert!(trade.spike_stops_cover_remaining());
+        assert_eq!(trade.orders[3].status, "placed");
+        assert_eq!(*requests.lock().unwrap(), [
+            "stop 6 @ 98", "stop 4 @ 98", "profit 2 @ 104", "cancel 101", "stop 5 @ 98",
+            "cancel 102", "stop 4 @ 114",
+        ]);
+        server.abort();
+    }
+
+    #[test]
     fn partial_take_profit_reduces_only_the_corresponding_stop_quantity() {
         let mut trade: Trade = serde_json::from_value(json!({
             "id":"test","strategy":{"id":"market-spike","name":"Market Spike"},"mode":"demo",
@@ -604,14 +895,14 @@ mod tests {
             quote: 106.0,
         });
         trade.orders.push(limit);
-        assert_eq!(trade.spike_exited(0), 2.0);
-        assert_eq!(trade.spike_exited(2), 0.0);
+        assert_eq!(trade.spike_remaining(0, false), 8.0);
+        assert_eq!(trade.spike_remaining(2, false), 10.0);
         assert!(!trade.spike_stops_cover_remaining());
         trade.orders[1].amount = 8.0;
         assert!(trade.spike_stops_cover_remaining());
         trade.orders[4].reported_filled = Some(3.0);
-        assert_eq!(trade.spike_exited(0), 3.0);
-        assert_eq!(trade.spike_exited(2), 0.0);
+        assert_eq!(trade.spike_remaining(0, false), 7.0);
+        assert_eq!(trade.spike_remaining(2, false), 10.0);
         assert!(!trade.spike_stops_cover_remaining());
         trade.orders[1].amount = 7.0;
         assert!(trade.spike_stops_cover_remaining());

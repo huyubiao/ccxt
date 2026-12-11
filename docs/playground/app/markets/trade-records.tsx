@@ -1,8 +1,9 @@
 "use client";
 
 import { Fragment, useId, useState, type FormEvent } from "react";
-import { isTradeActive, STANDARD_TAKER_FEE_RATE, tradeExecution, tradingModeLabels, type PositionAction, type PositionRequest,
-  type Trade, type TradeOrder, type TradingMode } from "@/lib/trading-types";
+import { confirmedExecution, isTradeActive, STANDARD_TAKER_FEE_RATE, tradeEntryBreakdown, tradeExecution, tradingModeLabels, type PositionAction,
+  type PositionRequest, type ScoredIncreaseTrigger, type Trade, type TradeOrder, type TradingMode } from "@/lib/trading-types";
+import type { AlertHistoryRow } from "@/lib/alert-history";
 import { marketNumberFormatter } from "@/lib/market-number";
 import { formatTradingError } from "@/lib/trading-error";
 import { useRecordSelection } from "./use-record-selection";
@@ -10,6 +11,7 @@ import { useRememberedDetails } from "./use-remembered-details";
 import styles from "./markets.module.css";
 
 const formatPrice = marketNumberFormatter({ maximumSignificantDigits: 10 });
+const formatOrderNumber = new Intl.NumberFormat("zh-CN", { maximumSignificantDigits: 15 }).format;
 const formatPnl = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 8, signDisplay: "exceptZero" });
 const formatFee = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 8 });
 const formatTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium" });
@@ -36,16 +38,174 @@ function unsuccessfulEntry(trade: Trade, entryPrice: number | null) {
   return trade.orders.some(({ kind, status }) => kind === "entry" && status === "canceled") ? "unfilled" : "failed";
 }
 
-export function TradeDetails({ trade, execution }: { trade: Trade; execution: ReturnType<typeof tradeExecution> }) {
+function savedIncreaseTrigger(trade: Trade, alerts: readonly AlertHistoryRow[]): ScoredIncreaseTrigger | undefined {
+  if (!trade.roundId) return;
+  const alert = alerts.find(({ roundId, continuation, openingOrder }) => roundId === trade.roundId &&
+    continuation?.addition && (continuation.tradeId ?? openingOrder?.tradeId) === trade.id);
+  const score = alert?.continuation?.score?.total;
+  const minimumScore = alert?.continuation?.target;
+  if (alert && score != null && minimumScore != null) {
+    return { alertTime: alert.time, alertLevel: alert.level, score, minimumScore };
+  }
+}
+
+function orderStatus(order: TradeOrder) {
+  const fill = confirmedExecution(order);
+  if (order.reportedFilled != null && order.reportedFilled > (fill?.filled ?? 0)) return "成交待核对";
+  if (fill && order.status === "canceled") return "部分成交，余单已撤销";
+  if (fill && order.status === "placed") return "部分成交";
+  if (!fill && (order.stopTriggered || order.status === "triggered")) return "已触发，成交待核对";
+  if (!fill && order.status === "filled") return "成交待核对";
+  if (order.status === "placed" && !order.exchangeId) return "挂单待核对";
+  return orderStatusLabels[order.status];
+}
+
+function exitLabel(order: TradeOrder, spikeBatch: boolean) {
+  if (order.kind === "limit-exit" && spikeBatch && order.entryIndex != null) return "分批止盈";
+  if (order.spikeTrendStop) return confirmedExecution(order) ? "趋势止损平仓" : "趋势止损";
+  if (order.kind === "stop-loss" && confirmedExecution(order)) return "止损平仓";
+  if (order.kind === "exit") return "市价平仓";
+  return orderLabels[order.kind];
+}
+
+function orderErrorReason(trade: Trade, order: TradeOrder) {
+  if (!order.error || trade.error?.endsWith(order.error)) return;
+  return formatTradingError(order.error, {
+    mode: trade.mode, protection: order.kind === "stop-loss" || order.kind === "take-profit",
+  });
+}
+
+function ExitOverview({ orders, trade, spikeBatch = false, title, showCanceledStop = false }: {
+  orders: TradeOrder[]; trade: Trade; spikeBatch?: boolean; title?: string; showCanceledStop?: boolean;
+}) {
+  const stopHistory = [false, true].map((trend) => {
+    const prices: number[] = [];
+    for (const order of orders) {
+      if (order.kind === "stop-loss" && Boolean(order.spikeTrendStop) === trend &&
+          order.triggerPrice != null && order.status !== "failed" &&
+          (order.exchangeId || confirmedExecution(order)) && prices.at(-1) !== order.triggerPrice) {
+        prices.push(order.triggerPrice);
+      }
+    }
+    return { trend, prices };
+  }).filter(({ prices }) => prices.length > 1);
+  const orderKey = (order: TradeOrder) => order.spikeTrendStop ? "trend" : order.kind;
+  const latestByKind = new Map(orders.map((order) => [orderKey(order), order]));
+  const fills = orders.filter((order) => confirmedExecution(order));
+  const other = orders.filter((order) => !confirmedExecution(order) && (
+    order.stopTriggered || order.reportedFilled || (order.status !== "canceled" && order.status !== "failed") ||
+    (latestByKind.get(orderKey(order)) === order && (order.status === "failed" || order.kind !== "stop-loss" || showCanceledStop))
+  ));
+  if (fills.length === 0 && other.length === 0 && stopHistory.length === 0) return null;
+  return <div className={title ? styles.tradeEntry : undefined}>
+    {title && <strong>{title}</strong>}
+    <dl className={styles.tradeExitOverview}>
+      {[...fills, ...other].map((order, index) => {
+        const fill = confirmedExecution(order);
+        const outcome = orderStatus(order);
+        const facts = [
+          fill ? `成交 ${formatOrderNumber(fill.filled)} · 均价 ${formatOrderNumber(fill.quote / fill.filled)}`
+            : order.amount > 0 && `数量 ${formatOrderNumber(order.amount)}`,
+          !fill && order.limitPrice != null && `限价 ${formatOrderNumber(order.limitPrice)}`,
+          order.triggerPrice != null && `触发价 ${formatOrderNumber(order.triggerPrice)}`,
+          (!fill || !["已触发", "已成交"].includes(outcome)) &&
+            (order.status === "canceled" && outcome === "已撤销" ? "已撤销，未见成交" : outcome),
+          orderErrorReason(trade, order),
+        ].filter(Boolean);
+        return <div key={index}>
+          <dt>{exitLabel(order, spikeBatch)}</dt>
+          <dd>{facts.join(" · ")}</dd>
+        </div>;
+      })}
+      {stopHistory.map(({ trend, prices }) => <div key={String(trend)}>
+        <dt>{trend ? "趋势止损价变化" : "止损价变化"}</dt>
+        <dd>{prices.map(formatOrderNumber).join(" → ")}</dd>
+      </div>)}
+    </dl>
+  </div>;
+}
+
+function OrderDetails({ trade, alerts }: { trade: Trade; alerts: readonly AlertHistoryRow[] }) {
+  const { entries, sharedExitAllocated, unallocatedExit } = tradeEntryBreakdown(trade);
+  let additions = 0;
+  const groups = new Map(entries.map((batch) => {
+    const order = trade.orders[batch.index];
+    const label = order.kind === "add-entry" ? `第 ${++additions} 次补仓` : "首单";
+    return [batch.index, { ...batch, order, label, exits: [] as TradeOrder[] }] as const;
+  }));
+  const legacyTrigger = additions === 1 ? savedIncreaseTrigger(trade, alerts) : undefined;
+  const onlyEntry = entries.length === 1 ? groups.get(entries[0].index) : undefined;
+  const shared: TradeOrder[] = [];
+  const unmatched: TradeOrder[] = [];
+  trade.orders.forEach((order, index) => {
+    if (groups.has(index)) return;
+    const group = order.entryIndex == null ? onlyEntry : groups.get(order.entryIndex);
+    (group?.exits ?? (order.entryIndex == null ? shared : unmatched)).push(order);
+  });
+
+  return <section className={styles.tradeEntryBreakdown} aria-label="逐笔开仓收益">
+    <h4>订单明细</h4>
+    <div className={styles.tradeEntryList}>
+      {[...groups.values()].map(({ index, order, label, entry, exit, needsReview, fullyClosed, netPnl, exits }) => {
+        const trigger = order.increaseTrigger ?? legacyTrigger;
+        const reason = orderErrorReason(trade, order);
+        const filledExits = exits.map(confirmedExecution).filter((fill) => fill !== null);
+        const showExitTotal = exit && (filledExits.length !== 1 || filledExits[0].filled !== exit.filled);
+        const status = needsReview ? "待核对" : !entry
+          ? (order.status === "canceled" ? "未成交" : orderStatusLabels[order.status])
+          : fullyClosed ? "已平仓" : trade.status === "closed" ? "待核对" : exit ? "部分平仓" : "未平仓";
+        return <div key={index} className={styles.tradeEntry}>
+          <div className={styles.tradeEntryHeader}>
+            <div className={styles.tradeEntryTitle}>
+              <h5>{label}</h5>
+              <span className={styles.tradeStatus} data-status={status === "未平仓" || status === "部分平仓" ? "active" : order.status === "failed" ? "failed" : undefined}>
+                {status}
+              </span>
+              {order.time != null && <time dateTime={new Date(order.time).toISOString()}>{formatTime.format(order.time)}</time>}
+            </div>
+            <div className={styles.tradeEntryPnl}>
+              <small>已实现净盈亏 (USDT)</small>
+              <strong className={netPnl === null || netPnl === 0 ? undefined : netPnl > 0 ? styles.buy : styles.sell}>
+                {netPnl === null ? "—" : formatPnl.format(netPnl)}
+              </strong>
+            </div>
+          </div>
+          {order.kind === "add-entry" && <p>{trigger
+            ? `长线走势评分 ${trigger.score} 分（门槛 ${trigger.minimumScore} 分） · 首报 ${trigger.alertLevel} 级 · ${formatTime.format(trigger.alertTime)}`
+            : "历史记录缺少补仓触发评分"}</p>}
+          <dl className={styles.tradeDetailGrid}>
+            <div><dt>{entry ? "开仓成交" : "计划开仓"}</dt><dd>{entry
+              ? `${formatOrderNumber(entry.filled)} · 均价 ${formatOrderNumber(entry.quote / entry.filled)}`
+              : order.amount > 0 ? formatOrderNumber(order.amount) : "—"}{!entry && order.limitPrice != null && <> · 限价 {formatOrderNumber(order.limitPrice)}</>}</dd></div>
+            {showExitTotal && <div><dt>累计平仓</dt><dd>{formatOrderNumber(exit.filled)} · 均价 {formatOrderNumber(exit.quote / exit.filled)}</dd></div>}
+          </dl>
+          {reason && <p>{reason}</p>}
+          <ExitOverview orders={exits} trade={trade} spikeBatch={!!order.spikeExit} showCanceledStop={!!entry && !fullyClosed && isTradeActive(trade)} />
+        </div>;
+      })}
+      <ExitOverview orders={shared} trade={trade} title="整仓平仓订单" showCanceledStop={isTradeActive(trade)} />
+      <ExitOverview orders={unmatched} trade={trade} title="归属待核对" />
+    </div>
+    {sharedExitAllocated && <p>整仓平仓成交额按各笔剩余数量比例分摊。</p>}
+    {unallocatedExit && <p>部分平仓成交待核对归属，逐笔盈亏仅计入已匹配成交。</p>}
+  </section>;
+}
+
+export function TradeDetails({ trade, execution, alerts = [] }: {
+  trade: Trade; execution: ReturnType<typeof tradeExecution>; alerts?: readonly AlertHistoryRow[];
+}) {
   const { entryFee, exitFee } = execution;
   const entryResult = unsuccessfulEntry(trade, execution.entryPrice);
   const errorReason = trade.error ? formatTradingError(trade.error, { mode: trade.mode }) : undefined;
   return (
     <>
-      <dl className={styles.tradeDetailGrid}>
+      {trade.orders.length > 0 && <OrderDetails trade={trade} alerts={alerts} />}
+      <dl className={`${styles.tradeDetailGrid} ${styles.tradeOverview}`}>
         <div><dt>策略</dt><dd>{trade.strategy.name}</dd></div>
         <div><dt>{entryResult ? "计划数量 / 金额 (USDT)" : "数量 / 金额 (USDT)"}</dt><dd>{trade.amount} / {formatPrice(trade.notional)}</dd></div>
         {trade.lastSpikeLevel == null && <div><dt>止损 / 止盈触发价</dt><dd>{formatPrice(trade.stopLoss ?? undefined)} / {formatPrice(trade.takeProfit ?? undefined)}</dd></div>}
+        {trade.spikeTrend && trade.orders.some((order) => (order.spikeSplit?.trend ?? 0) > 0) &&
+          <div><dt>趋势止损回撤</dt><dd>{formatOrderNumber(trade.spikeTrend.drawdownPercent)}%</dd></div>}
         {trade.pendingLimitExitPercent != null && <div><dt>自动出场</dt><dd>正在核对并挂单，后台会自动处理</dd></div>}
         <div><dt>开仓手续费 (USDT)</dt><dd>{entryFee === null ? "—" : formatFee.format(entryFee)}</dd></div>
         <div><dt>平仓手续费 (USDT)</dt><dd>{exitFee === null ? "—" : formatFee.format(exitFee)}</dd></div>
@@ -56,33 +216,6 @@ export function TradeDetails({ trade, execution }: { trade: Trade; execution: Re
         {errorReason && <div className={styles.tradeErrorDetail}><dt>{trade.status === "failed" && entryResult !== "unfilled" ? "失败原因" : "详情"}</dt><dd>{errorReason}</dd></div>}
         {trade.error && trade.error !== errorReason && <div className={styles.tradeErrorDetail}><dt>原始错误</dt><dd>{trade.error}</dd></div>}
       </dl>
-      {trade.orders.length > 0 && (
-        <div className={styles.tradeOrders}>
-          <strong>订单明细</strong>
-          <ul>
-            {trade.orders.map((order, index) => {
-              const batch = order.spikeExit ?? (order.entryIndex == null ? undefined : trade.orders[order.entryIndex]?.spikeExit);
-              const repeatedEntryError = entryResult === "failed" && order.kind === "entry" && order.error && trade.error?.endsWith(order.error);
-              const orderError = repeatedEntryError ? undefined : order.error;
-              const orderReason = orderError && formatTradingError(orderError, {
-                mode: trade.mode, protection: order.kind === "stop-loss" || order.kind === "take-profit",
-              });
-              return <li key={index}>
-                {orderLabels[order.kind]} {order.side === "buy" ? "买" : "卖"}
-                {batch && ` · ${batch.level} 级仓 · 数量 ${order.amount}`}
-                {order.triggerPrice !== null ? ` 触发价 ${formatPrice(order.triggerPrice)}` : ""}
-                {order.limitPrice != null ? ` 限价 ${formatPrice(order.limitPrice)}` : ""}
-                {order.execution ? ` 成交均价 ${formatPrice(order.execution.quote / order.execution.filled)}` : ""} · {
-                  order.kind === "limit-exit" && order.status === "placed" && order.execution ? "部分成交" :
-                    order.kind === "add-entry" && order.status === "placed" ? "待核对" : orderStatusLabels[order.status]}
-                {order.exchangeId && <> · 订单号 {order.exchangeId}</>}
-                {orderReason && <> · {orderReason}</>}
-                {orderError && orderError !== orderReason && <small className={styles.tradeOrderRawError}>原始错误 {orderError}</small>}
-              </li>;
-            })}
-          </ul>
-        </div>
-      )}
     </>
   );
 }
@@ -156,8 +289,9 @@ export function PositionControls({ trade, disabled, onManage }: {
   </section>;
 }
 
-export default function TradeRecords({ trades, activeMode, accountRevision, canDelete, onDelete, onClose, onManage }: {
+export default function TradeRecords({ trades, alerts, activeMode, accountRevision, canDelete, onDelete, onClose, onManage }: {
   trades: readonly Trade[];
+  alerts?: readonly AlertHistoryRow[];
   activeMode: TradingMode;
   accountRevision?: string;
   canDelete: boolean;
@@ -335,7 +469,7 @@ export default function TradeRecords({ trades, activeMode, accountRevision, canD
                   {isExpanded && <tr><td id={detailId} colSpan={COLUMN_COUNT} className={styles.tradeDetailCell}>
                     {manageable && trade.lastSpikeLevel == null && <PositionControls trade={trade} disabled={deleting || closing !== null || managing}
                       onManage={(action) => manage(trade.id, action)} />}
-                    <TradeDetails trade={trade} execution={execution} />
+                    <TradeDetails trade={trade} execution={execution} alerts={alerts} />
                   </td></tr>}
                 </Fragment>;
               })}

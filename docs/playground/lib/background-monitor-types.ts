@@ -62,9 +62,10 @@ export type ContinuationResult = {
 };
 
 export type OpeningOrder = {
-  status: "pending" | "submitting" | "ordered" | "unfilled" | "no-account" | "timed-out" | "unknown" | "interrupted" | "failed";
+  status: "pending" | "submitting" | "ordered" | "unfilled" | "no-account" | "timed-out" | "unknown" | "interrupted" | "failed" | "drawdown-paused";
   plannedNotional?: number;
   limitPrice?: number;
+  pausedUntil?: number | null;
   tradeId?: string;
   error?: string | null;
 };
@@ -99,6 +100,7 @@ export type BackgroundRecord = {
 };
 export type BackgroundMonitorStatus = {
   configured: boolean;
+  candleWarmup?: { ready: boolean; complete: number; total: number };
   rule: BackgroundRule;
   worker: "offline" | "idle" | "connecting" | "connected";
   records: BackgroundRecord[];

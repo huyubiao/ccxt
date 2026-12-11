@@ -72,6 +72,8 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const health = useMarketServiceHealth();
   const server = background.mode === "local";
   const canEdit = background.mode !== "loading" && !background.saving && !background.deleting;
+  const candleWarmup = background.data?.candleWarmup;
+  const warmingUp = background.mode === "local" && candleWarmup?.ready === false;
   const serverRule = background.data?.configured ? background.data.rule : null;
   const strategyNotifications = useStrategyNotifications();
   const { config: dingTalkConfig, configMessage: dingTalkConfigMessage } = strategyNotifications;
@@ -317,7 +319,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   }
 
   function toggleMonitoring(next: boolean) {
-    if (!canEdit || next === strategyEnabled) return;
+    if (!canEdit || next === strategyEnabled || (next && warmingUp)) return;
     const message = next
       ? server
         ? "确定启用异动上涨监控策略？启用后将按当前规则监控上涨，关闭网页后仍会继续。"
@@ -404,6 +406,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const worker = background.data?.worker;
   const monitoringStatus = background.mode !== "browser" && (health.state === "unavailable" || background.readError)
     ? "无法确认监控状态" : background.mode === "loading" ? "正在读取监控状态"
+    : warmingUp ? "等待 K 线补齐"
     : !strategyEnabled ? "监控已停止"
     : server ? worker === "connected" ? "行情已连接 · 关闭网页后继续"
       : worker === "offline" ? "监控进程离线，正在重试" : "正在连接行情"
@@ -418,12 +421,18 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       <div className={styles.monitorBody}>
         <div className={styles.monitorHeading}>
           <label className={styles.monitorSwitch}>
-            <input type="checkbox" role="switch" checked={strategyEnabled} disabled={!canEdit}
+            <input type="checkbox" role="switch" checked={strategyEnabled} disabled={!canEdit || (warmingUp && !strategyEnabled)}
+              aria-describedby={warmingUp ? "candle-warmup-status" : undefined}
               onChange={(event) => toggleMonitoring(event.target.checked)} />
             启用策略
           </label>
           {background.saving && <span role="status">正在保存策略…</span>}
         </div>
+        {warmingUp && <p id="candle-warmup-status" role="status">
+          {candleWarmup.total > 0
+            ? `正在补齐 24 根已收盘小时线、60 根已收盘分钟线和两个周期的当前 K 线，已完成 ${candleWarmup.complete}/${candleWarmup.total} 个币种。`
+            : "正在准备可交易币种的小时线和分钟线。"}全部补齐后才能启用策略。
+        </p>}
         {background.error && <p role="alert">{background.error}</p>}
         <section className={`${styles.result} ${styles.monitorSettings}`} aria-label="告警设置">
           <form className={styles.monitorForm} onSubmit={saveSettings}>
@@ -459,7 +468,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           <div className={styles.monitorHelp}>
             <p><strong>首次触发窗口</strong> <span id="alert-window-help">填 30 就按最近 30 秒内的最低价计算涨幅。</span></p>
             <p><strong>升级观察</strong> <span id="alert-observation-help">从首次告警确认时开始计时，涨幅达到下一级时升级并重新计时。到期或价格回落到原始参考价及以下时结束本轮。</span></p>
-            <p><strong>上涨幅度</strong> <span id="alert-up-help">填 5，价格较窗口内最低价上涨 5% 时立即确认告警。</span></p>
+            <p><strong>上涨幅度</strong> <span id="alert-up-help">填 5，价格较窗口内最低价上涨 5% 时立即确认告警，新开仓的趋势止损回撤也为 5%。</span></p>
           </div>
           {coinCount !== null && <p>可交易币种共 {coinCount} 个</p>}
           <p role="status">
@@ -504,6 +513,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <p><strong>异动前长线走势（100 分）</strong> 只在首次告警时计算。取首报所在小时之前的 {continuation.lookbackHours} 根完整小时线，用（最高价 − 最低价）÷ 最低价计算横盘振幅。升级沿用首报得分。</p>
             <p><strong>异动前横盘</strong> 振幅不超过首报设定上涨幅度（当前 {displayedUp}%）时得 100 分。超出部分每达到上涨幅度的 5% 扣 1 分，扣分向上取整，最低得 0 分。</p>
             <p id="spike-order-budget-help">首报按首投金额提交 IOC 限价买单，限价为触发价的 101%。首单成交且评分至少 60 分时，1–4 级可补仓一次，受本轮最高投入金额约束。补仓 IOC 限价为当时标记价的 101%。</p>
+            <p>告警后检查 K 线。较北京时间当日开盘下跌至少 11%，或最近 16 根分钟线（含当前分钟）从开盘到收盘下跌至少 7%，该币暂停自动开仓和补仓 1 小时。若数据不全且未命中任一条件，跳过本次首单。</p>
             <p>每笔成交先设止损，可拆分时按该笔成交量的 30% 挂止盈。首单止损设在原始参考价，之后每 30 秒按成交走势判断是否上移。</p>
           </div>
         </section>
@@ -525,7 +535,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         </div>
       </details>
       {strategy}
-      <TradeRecords trades={trading.data?.trades ?? []} activeMode={trading.data?.enabled ? trading.data.mode : "off"}
+      <TradeRecords trades={trading.data?.trades ?? []} alerts={history} activeMode={trading.data?.enabled ? trading.data.mode : "off"}
         accountRevision={trading.data?.accountRevision} canDelete={trading.mode === "local"}
         onDelete={trading.deleteTrades} onClose={trading.closeTrade} onManage={trading.manageTrade} />
     </section>

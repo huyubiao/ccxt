@@ -49,7 +49,7 @@ enum PositionAction {
 
 impl Trader {
     pub async fn manage_position(&self, request: PositionRequest) -> TradeResult<Value> {
-        let _operation = self.operations.lock().await;
+        let _symbol = self.symbol_lock(&self.load(&request.trade_id)?.symbol).lock_owned().await;
         let account = self.account.read().await;
         if Uuid::parse_str(&request.account_revision).ok() != Some(account.revision) {
             return Err("币安账号状态已变化，请刷新后重试。".into());
@@ -315,7 +315,7 @@ impl Trader {
     ) -> TradeResult<()> {
         let (side, amount, mut params) = closing_order(trade, position);
         params["timeInForce"] = json!("GTC");
-        self.submit_exit(core, trade, LIMIT_EXIT, side, amount, price, params, None)
+        self.submit_exit(core, trade, LIMIT_EXIT, side, amount, price, params, None, false)
             .await
     }
 
@@ -351,7 +351,7 @@ impl Trader {
         } else {
             let side = trade.side.exit();
             let params = protection_params(trade, kind, price);
-            self.submit_exit(core, trade, kind, side, amount, price, params, None)
+            self.submit_exit(core, trade, kind, side, amount, price, params, None, false)
                 .await?;
         }
         if kind == STOP_LOSS {
@@ -380,6 +380,7 @@ impl Trader {
         price: f64,
         mut params: Value,
         entry_index: Option<usize>,
+        spike_trend_stop: bool,
     ) -> TradeResult<()> {
         let limit = kind == LIMIT_EXIT;
         let client_id = format!("pg-{}", Uuid::new_v4().simple());
@@ -398,6 +399,7 @@ impl Trader {
         );
         order.limit_price = limit.then_some(price);
         order.entry_index = entry_index;
+        order.spike_trend_stop = spike_trend_stop;
         order.client_order_id = Some(client_id);
         let index = trade.orders.len();
         trade.orders.push(order);
@@ -466,7 +468,7 @@ impl Trader {
                 let _ = self.sync_exit(core, trade, index, false).await;
             }
             let order = &trade.orders[index];
-            if order.kind == STOP_LOSS && order.spike_stop_triggered() {
+            if order.kind == STOP_LOSS && !order.spike_trend_stop && order.spike_stop_triggered() {
                 if let Some(entry_index) = order.entry_index {
                     let _ = self.cancel_spike_profit(core, trade, entry_index).await;
                 }

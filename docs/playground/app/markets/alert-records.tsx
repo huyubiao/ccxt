@@ -27,7 +27,7 @@ const continuationLabels: Record<ContinuationResult["status"], string> = {
 const openingLabels: Record<OpeningOrder["status"], string> = {
   pending: "IOC 待提交", submitting: "IOC 提交中", ordered: "IOC 已成交", unfilled: "IOC 未成交",
   "no-account": "未连接交易账号", "timed-out": "IOC 开仓超时", unknown: "IOC 结果待核对",
-  interrupted: "IOC 已中断", failed: "IOC 下单失败",
+  interrupted: "IOC 已中断", failed: "IOC 下单失败", "drawdown-paused": "跌幅保护 · 已暂停开仓",
 };
 const sideLabels = { long: "多头", short: "空头" };
 const marketStateLabels = { sideways: "异动前横盘", uptrend: "异动前上升趋势" };
@@ -153,13 +153,15 @@ function ContinuationCell({ row, trades, onOpen }: { row: AlertHistoryRow; trade
 function openingOrderDetails(row: AlertHistoryRow, trades: readonly Trade[]) {
   const order = row.openingOrder;
   if (!order) return;
-  const trade = trades.find((trade) => trade.strategy.id === "market-spike" && trade.symbol === row.symbol &&
+  const trade = order.status === "drawdown-paused" ? undefined : trades.find((trade) => trade.strategy.id === "market-spike" && trade.symbol === row.symbol &&
     (order.tradeId ? trade.id === order.tradeId : row.roundId && trade.roundId === row.roundId));
   const entry = trade?.orders.find(({ kind }) => kind === "entry");
   const fill = entry?.execution;
   let label = openingLabels[order.status];
   if (entry?.status === "canceled") label = openingLabels.unfilled;
-  if (trade?.status === "failed" && !fill && entry?.status !== "canceled") label = openingLabels.failed;
+  if (trade?.status === "failed" && !fill && entry?.status !== "canceled") {
+    label = openingLabels.failed;
+  }
   if (entry && fill) label = fill.filled < entry.amount - entry.amount * 1e-8 ? "IOC 部分成交" : openingLabels.ordered;
   const error = trade?.error ?? order.error ?? entry?.error;
   const reason = error ? formatTradingError(error, { mode: trade?.mode }) : undefined;
@@ -183,8 +185,11 @@ export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trade
     </dl>
     {failure && <div className={styles.alertScoreFailure}>{failure.reason}</div>}
     {score && <ScoreBreakdown score={score} usesFirstAlert={row.observationMinutes !== undefined} />}
-    {openingOrder && opening && <ScoreGroup title="首报 IOC 开仓">
+    {openingOrder && opening && <ScoreGroup title={openingOrder.status === "drawdown-paused" ? "开仓保护" : "首报 IOC 开仓"}>
       <ScoreMetric label="结果">{opening.label}</ScoreMetric>
+      {openingOrder.pausedUntil != null && <ScoreMetric label="暂停至">
+        <time dateTime={new Date(openingOrder.pausedUntil).toISOString()}>{formatTime.format(openingOrder.pausedUntil)}</time>
+      </ScoreMetric>}
       {openingOrder.plannedNotional != null && <ScoreMetric label="首投金额">{formatMarketAmount(openingOrder.plannedNotional)} USDT</ScoreMetric>}
       {openingOrder.limitPrice != null && <ScoreMetric label="买入限价">{formatPrice(openingOrder.limitPrice)} USDT</ScoreMetric>}
       {opening.fill && <ScoreMetric label="实际成交">{opening.fill.filled} / {opening.entry?.amount}</ScoreMetric>}

@@ -625,8 +625,20 @@
 .tradeDetailGrid dt { color: hsl(var(--muted-foreground)); font-size: 12px; }
 .tradeDetailGrid dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
 .tradeErrorDetail { grid-column: 1 / -1; }
-.tradeOrders { margin-top: 12px; }
-.tradeOrders ul { margin: 4px 0 0; padding-inline-start: 20px; }
-.tradeOrderRawError { display: block; color: hsl(var(--muted-foreground)); }
+.tradeEntryBreakdown { display: grid; gap: 8px; margin-bottom: 16px; }
+.tradeEntryBreakdown h4, .tradeEntryTitle h5 { margin: 0; font-size: 14px; }
+.tradeEntryList { display: grid; gap: 8px; }
+.tradeEntry { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(var(--card)); }
+.tradeEntryHeader { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
+.tradeEntryTitle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.tradeEntryPnl { display: flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; }
+.tradeEntryPnl strong { font-size: 15px; }
+.tradeEntryPnl small, .tradeEntryTitle time, .tradeEntryBreakdown p { color: hsl(var(--muted-foreground)); font-size: 12px; }
+.tradeEntryBreakdown p { margin: 0; }
+.tradeExitOverview { display: grid; gap: 6px; margin: 0; padding-top: 8px; border-top: 1px solid hsl(var(--border)); }
+.tradeExitOverview > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: baseline; gap: 10px; }
+.tradeExitOverview dt { font-weight: 600; }
+.tradeExitOverview dd { margin: 0; font-variant-numeric: tabular-nums; }
+.tradeOverview { padding-top: 10px; border-top: 1px solid hsl(var(--border)); }
 .tradePagination { margin-top: 12px; color: hsl(var(--muted-foreground)); font-size: 13px; }
 .tradeFeeNote { margin: 12px 0 0; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.5; }

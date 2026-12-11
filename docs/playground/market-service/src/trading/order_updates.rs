@@ -193,7 +193,7 @@ impl Trader {
         revision: Uuid,
         update: ExitUpdate<'_>,
     ) -> super::TradeResult<()> {
-        let _operation = self.operations.lock().await;
+        let _symbol = self.symbol_lock(update.symbol).lock_owned().await;
         let account = self.account.read().await;
         let Some(exchange) = account
             .exchange
@@ -237,7 +237,11 @@ impl Trader {
             let mut core = exchange.lock().await;
             return match update.change {
                 Change::StopTriggered => {
-                    self.cancel_spike_profit(&mut core, &mut trade, batch).await
+                    if trade.orders[index].spike_trend_stop {
+                        Ok(())
+                    } else {
+                        self.cancel_spike_profit(&mut core, &mut trade, batch).await
+                    }
                 }
                 Change::ProfitFilled(_) => {
                     self.sync_spike_exits(&mut core, &mut trade, Some(batch))
@@ -419,14 +423,15 @@ mod tests {
         let mut trade = two_batches();
         trade.deadline = Some(1000 + 30 * 60 * 1000);
         trader.save(&trade).unwrap();
+        // Neither a slow entry nor a full entry pool may stall another symbol's stops.
+        let _sol = trader.entry_access("SOLUSDT", revision).await.unwrap();
+        let _eth = trader.entry_access("ETHUSDT", revision).await.unwrap();
         for update in [
             json!({"e":"ORDER_TRADE_UPDATE","o":{"o":"LIMIT","x":"TRADE","i":641,"s":"BTCUSDT","S":"SELL","ps":"LONG","z":"3"}}),
             json!({"e":"ALGO_UPDATE","o":{"o":"STOP_MARKET","X":"TRIGGERING","aid":232,"s":"BTCUSDT","S":"SELL","ps":"LONG"}}),
         ] {
-            trader
-                .apply_spike_exit_update(revision, ExitUpdate::parse(&update).unwrap())
-                .await
-                .unwrap();
+            let apply = trader.apply_spike_exit_update(revision, ExitUpdate::parse(&update).unwrap());
+            timeout(Duration::from_secs(2), apply).await.expect("exit blocked by entries").unwrap();
         }
         assert_eq!(
             *requests.lock().unwrap(),

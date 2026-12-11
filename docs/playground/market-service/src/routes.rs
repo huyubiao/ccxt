@@ -11,15 +11,14 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 
 use crate::binance::{number, Binance, Endpoint};
+use crate::candles::CandleWarmup;
+use crate::clock::{beijing_day_start, DAY_MS};
 use crate::markets::{Exchange, Kind, MarketError, Markets};
 use crate::notifications::{format_test, Notifier};
 use crate::now_ms;
 use crate::store::{Store, ALERT_HISTORY_LIMIT};
 use crate::strategy::Rule;
 use crate::trading::{PositionRequest, Trader};
-
-const DAY_MS: i64 = 86_400_000;
-const BEIJING_OFFSET_MS: i64 = 28_800_000;
 
 #[derive(Clone)]
 struct Service {
@@ -31,6 +30,7 @@ struct Service {
     research: Arc<crate::research::Research>,
     holders: Arc<crate::holders::Holders>,
     trader: Option<Arc<Trader>>,
+    candle_warmup: tokio::sync::watch::Receiver<CandleWarmup>,
 }
 
 pub fn router(
@@ -39,6 +39,7 @@ pub fn router(
     notifier: Arc<Notifier>,
     trader: Option<Arc<Trader>>,
     token: Option<Arc<str>>,
+    candle_warmup: tokio::sync::watch::Receiver<CandleWarmup>,
 ) -> crate::store::Result<Router> {
     let markets = Arc::new(Markets::new(Arc::clone(&binance))?);
     let research = Arc::new(crate::research::Research::new(Arc::clone(&markets))?);
@@ -89,6 +90,7 @@ pub fn router(
             research,
             holders,
             trader,
+            candle_warmup,
         });
     Ok(app)
 }
@@ -343,7 +345,7 @@ async fn alert_context(
     };
     let now = now_ms();
     if query.view.as_deref() == Some("day-open") {
-        if time <= 0 || time > now || (time + BEIJING_OFFSET_MS).rem_euclid(DAY_MS) != 0 {
+        if time <= 0 || time > now || time != beijing_day_start(time) {
             return invalid();
         }
         return match binance
@@ -408,7 +410,13 @@ async fn monitor_status(State(state): State<Service>) -> Response {
     let Some(store) = state.store else {
         return error(StatusCode::FORBIDDEN, "后台监控仅在本地设置模式下可管理。");
     };
-    store_response(move || store.status(now_ms()), "无法读取后台监控记录。").await
+    store_response(move || monitor_snapshot(&store, &state.candle_warmup), "无法读取后台监控记录。").await
+}
+
+fn monitor_snapshot(store: &Store, warmup: &tokio::sync::watch::Receiver<CandleWarmup>) -> crate::store::Result<Value> {
+    let mut status = store.status(now_ms())?;
+    status["candleWarmup"] = json!(*warmup.borrow());
+    Ok(status)
 }
 
 async fn monitor_rule(
@@ -438,19 +446,39 @@ async fn monitor_rule(
             "请检查告警时间窗口、上涨幅度和观察期。首投至少为 5 USDT，最高投入金额不得低于首投金额。",
         );
     };
+    if rule.enabled && !state.candle_warmup.borrow().ready
+        && (rule.continuation.auto_trade || !store.rule().is_ok_and(|current| current.enabled))
+    {
+        let warmup = *state.candle_warmup.borrow();
+        let reason = format!("正在补齐 24 根已收盘小时线、60 根已收盘分钟线和两个周期的当前 K 线，已完成 {}/{} 个币种，补齐后才能启用策略。",
+            warmup.complete, warmup.total);
+        return no_store(error(StatusCode::CONFLICT, &reason));
+    }
     if rule.continuation.auto_trade {
         let (Some(trader), Some(revision)) = (state.trader, revision) else {
             return no_store(error(StatusCode::BAD_REQUEST, "请连接币安账号后再保存自动下单设置。"));
         };
-        if let Err(message) = trader.save_automatic_rule(rule, revision).await {
+        if let Err(message) = trader.save_automatic_rule(rule, revision, &state.candle_warmup).await {
             return no_store(error(StatusCode::BAD_REQUEST, &message));
         }
-        return store_response(move || store.status(now_ms()), "无法读取后台监控记录。").await;
+        return store_response(move || monitor_snapshot(&store, &state.candle_warmup), "无法读取后台监控记录。").await;
     }
     store_response(
         move || {
-            store.save_rule(rule)?;
-            store.status(now_ms())
+            {
+                let warmup = state.candle_warmup.borrow();
+                if rule.enabled && !warmup.ready {
+                    // Allow turning off automatic trading during a directory refresh.
+                    // A concurrent stop must still prevent this request from restarting monitoring.
+                    store.save_rule_guarded(rule, |previous| {
+                        if previous.is_some_and(|current| current.enabled) { Ok(()) }
+                        else { Err("正在补齐 K 线。".into()) }
+                    })?;
+                } else {
+                    store.save_rule(rule)?;
+                }
+            }
+            monitor_snapshot(&store, &state.candle_warmup)
         },
         "无法保存后台监控设置。",
     )
@@ -493,7 +521,7 @@ async fn monitor_delete(
         return store_response(
             move || {
                 store.delete_watches(&rows)?;
-                store.status(now_ms())
+                monitor_snapshot(&store, &state.candle_warmup)
             },
             "无法删除自动下单任务记录。",
         )
@@ -517,7 +545,7 @@ async fn monitor_delete(
     store_response(
         move || {
             store.delete_spikes(&rows)?;
-            store.status(now_ms())
+            monitor_snapshot(&store, &state.candle_warmup)
         },
         "无法删除告警记录。",
     )
@@ -759,18 +787,34 @@ mod tests {
     async fn monitor_accepts_an_upward_only_rule() {
         let token: Arc<str> = "a".repeat(64).into();
         let store = Arc::new(Store::open_memory().unwrap());
+        let (warmup, readiness) = tokio::sync::watch::channel(CandleWarmup { ready: false, complete: 1, total: 2 });
         let app = router(
             Arc::new(Binance::new()),
             Some(Arc::clone(&store)),
             Arc::new(Notifier::new(false).unwrap()),
             None,
             Some(token.clone()),
+            readiness,
         ).unwrap();
         let rule = json!({
             "enabled": true, "notify": false, "up": 6, "seconds": 30,
             "turnoverMultiple": 3, "observation": {"minutes": 12, "upPercent": 4},
             "continuation": {"lookbackHours": 16, "maxRangePercent": 6.5, "initialNotional": 12.5, "maxRoundNotional": 35}
         });
+        let request = axum::http::Request::builder()
+            .uri("/api/markets/background-monitor")
+            .method(Method::PUT)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(rule.to_string()))
+            .unwrap();
+        let blocked = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        assert!(!store.rule().unwrap().enabled);
+        let status = monitor_snapshot(&store, &warmup.subscribe()).unwrap();
+        assert_eq!(status["candleWarmup"], json!({"ready":false,"complete":1,"total":2}));
+        warmup.send_replace(CandleWarmup { ready: true, complete: 2, total: 2 });
         for (up, status) in [(Value::Null, StatusCode::BAD_REQUEST), (json!(-6), StatusCode::BAD_REQUEST),
             (json!(6), StatusCode::OK)] {
             let mut body = rule.clone();
@@ -793,6 +837,21 @@ mod tests {
         let continuation = serde_json::to_value(saved.continuation).unwrap();
         assert!(continuation.get("maxRangePercent").is_none());
         assert_eq!(continuation["maxRoundNotional"], 35.0);
+
+        let mut automatic = saved;
+        automatic.continuation.auto_trade = true;
+        store.save_rule(automatic).unwrap();
+        warmup.send_replace(CandleWarmup { ready: false, complete: 2, total: 3 });
+        let disable_orders = axum::http::Request::builder()
+            .uri("/api/markets/background-monitor")
+            .method(Method::PUT)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(rule.to_string())).unwrap();
+        assert_eq!(app.clone().oneshot(disable_orders).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(store.rule().unwrap(), saved);
+        warmup.send_replace(CandleWarmup { ready: true, complete: 3, total: 3 });
 
         let request = axum::http::Request::builder()
             .uri("/api/markets/background-monitor")
@@ -836,6 +895,7 @@ mod tests {
         let app = router(
             Arc::new(Binance::new()), Some(store), Arc::new(Notifier::new(false).unwrap()),
             None, Some(token.clone()),
+            tokio::sync::watch::channel(CandleWarmup::default()).1,
         ).unwrap();
         let request = |method, body| axum::http::Request::builder()
             .uri("/api/markets/background-monitor")
@@ -881,6 +941,7 @@ mod tests {
             Arc::new(Notifier::new(false).unwrap()),
             None,
             Some(token.clone()),
+            tokio::sync::watch::channel(CandleWarmup::default()).1,
         )
         .unwrap();
         let notification = "/api/strategy-notifications";

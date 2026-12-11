@@ -6,6 +6,8 @@ export const STANDARD_TAKER_FEE_RATE = 0.0005;
 
 export type TradeExecution = { filled: number; quote: number };
 
+export type ScoredIncreaseTrigger = { alertTime: number; alertLevel: number; score: number; minimumScore: number };
+
 export type TradeOrder = {
   kind: "entry" | "add-entry" | "stop-loss" | "take-profit" | "exit" | "limit-exit";
   side: "buy" | "sell";
@@ -14,9 +16,14 @@ export type TradeOrder = {
   limitPrice?: number | null;
   entryIndex?: number;
   spikeExit?: { level: number; triggerTime: number; stop: number; target: number };
+  spikeSplit?: { takeProfit: number; trend: number };
+  spikeTrendStop?: boolean;
+  increaseTrigger?: ScoredIncreaseTrigger;
   exchangeId: string | null;
   average: number | null;
   execution?: TradeExecution | null;
+  reportedFilled?: number;
+  stopTriggered?: boolean;
   status: "placed" | "filled" | "canceled" | "triggered" | "failed";
   error: string | null;
   time: number;
@@ -27,6 +34,7 @@ export type Trade = {
   strategy: { id: string; name: string };
   roundId?: string;
   lastSpikeLevel?: number;
+  spikeTrend?: { nextMinute: number; highestClose: number | null; drawdownPercent: number };
   mode: TradingMode;
   symbol: string;
   unifiedSymbol: string;
@@ -93,27 +101,119 @@ export function isTradeActive(trade: Pick<Trade, "status">) {
   return trade.status === "opening" || trade.status === "open" || trade.status === "closing";
 }
 
+function isEntry(order: TradeOrder) {
+  return order.kind === "entry" || order.kind === "add-entry";
+}
+
+export function confirmedExecution(order: TradeOrder) {
+  const fill = order.execution;
+  return fill && Number.isFinite(fill.filled) && Number.isFinite(fill.quote) && fill.filled > 0 && fill.quote > 0
+    ? fill : null;
+}
+
+function sameQuantity(a: number, b: number) {
+  return Math.abs(a - b) <= Math.max(a, b) * 1e-8;
+}
+
+function addExecution(total: TradeExecution, fill: TradeExecution) {
+  total.filled += fill.filled;
+  total.quote += fill.quote;
+}
+
+function netPnl(side: TradeSide, entryQuote: number, exitQuote: number) {
+  return (exitQuote - entryQuote) * (side === "long" ? 1 : -1) -
+    entryQuote * STANDARD_TAKER_FEE_RATE - exitQuote * STANDARD_TAKER_FEE_RATE;
+}
+
 export function tradeExecution(trade: Pick<Trade, "side" | "orders">) {
   const entry = { filled: 0, quote: 0 };
   const exit = { filled: 0, quote: 0 };
   for (const order of trade.orders) {
-    const execution = order.execution;
-    if (!execution || !Number.isFinite(execution.filled) || !Number.isFinite(execution.quote) ||
-        execution.filled <= 0 || execution.quote <= 0) continue;
-    const leg = order.kind === "entry" || order.kind === "add-entry" ? entry : exit;
-    leg.filled += execution.filled;
-    leg.quote += execution.quote;
+    const execution = confirmedExecution(order);
+    if (execution) addExecution(isEntry(order) ? entry : exit, execution);
   }
   const entryFee = entry.filled > 0 ? entry.quote * STANDARD_TAKER_FEE_RATE : null;
   const exitFee = exit.filled > 0 ? exit.quote * STANDARD_TAKER_FEE_RATE : null;
-  const sign = trade.side === "long" ? 1 : -1;
-  const complete = Math.abs(entry.filled - exit.filled) <= Math.max(entry.filled, exit.filled) * 1e-8;
   return {
     entryPrice: entry.filled > 0 ? entry.quote / entry.filled : null,
     exitPrice: exit.filled > 0 ? exit.quote / exit.filled : null,
     entryFee,
     exitFee,
-    netPnl: complete && entryFee !== null && exitFee !== null
-      ? (exit.quote - entry.quote) * sign - entryFee - exitFee : null,
+    netPnl: sameQuantity(entry.filled, exit.filled) && entryFee !== null && exitFee !== null
+      ? netPnl(trade.side, entry.quote, exit.quote) : null,
+  };
+}
+
+function unconfirmedFill(order: TradeOrder, execution: TradeExecution | null) {
+  const filled = execution?.filled ?? 0;
+  const reported = order.reportedFilled ?? 0;
+  return (!execution && (order.status === "filled" || order.status === "triggered")) ||
+    (reported > filled && !sameQuantity(reported, filled));
+}
+
+export function tradeEntryBreakdown(trade: Pick<Trade, "side" | "orders">) {
+  const entries = new Map<number, { index: number; entry: TradeExecution | null; exit: TradeExecution; needsReview: boolean }>();
+  trade.orders.forEach((order, index) => {
+    if (!isEntry(order)) return;
+    const entry = confirmedExecution(order);
+    entries.set(index, {
+      index, entry, exit: { filled: 0, quote: 0 },
+      needsReview: unconfirmedFill(order, entry) || (!entry && order.status === "placed"),
+    });
+  });
+  const shared = { filled: 0, quote: 0 };
+  let sharedPending = false;
+  let unmatched = false;
+  trade.orders.forEach((order) => {
+    if (isEntry(order)) return;
+    const execution = confirmedExecution(order);
+    const pending = unconfirmedFill(order, execution);
+    if (order.entryIndex == null) {
+      if (execution) addExecution(shared, execution);
+      sharedPending ||= pending;
+    } else {
+      const batch = entries.get(order.entryIndex);
+      if (batch?.entry) {
+        if (execution) addExecution(batch.exit, execution);
+        batch.needsReview ||= pending;
+      } else {
+        unmatched ||= !!execution || pending;
+      }
+    }
+  });
+
+  const batches = [...entries.values()];
+  const remaining = batches.flatMap((batch) => {
+    if (!batch.entry || sameQuantity(batch.entry.filled, batch.exit.filled)) return [];
+    const amount = batch.entry.filled - batch.exit.filled;
+    if (amount > 0) return [{ batch, amount }];
+    batch.needsReview = true;
+    unmatched = true;
+    return [];
+  });
+  const totalRemaining = remaining.reduce((sum, { amount }) => sum + amount, 0);
+  // An incomplete shared exit has no unique attribution while multiple batches still have an open balance.
+  const canAllocate = shared.filled > 0 && !unmatched && !sharedPending &&
+    !batches.some(({ needsReview }) => needsReview) &&
+    (sameQuantity(totalRemaining, shared.filled) || (remaining.length === 1 && shared.filled < totalRemaining));
+  if (canAllocate) {
+    for (const { batch, amount } of remaining) {
+      const share = amount / totalRemaining;
+      addExecution(batch.exit, { filled: shared.filled * share, quote: shared.quote * share });
+    }
+  }
+  return {
+    entries: batches.map(({ index, entry, exit, needsReview }) => {
+      const fullyClosed = !!entry && sameQuantity(entry.filled, exit.filled);
+      const confirmed = entry && exit.filled > 0 && (fullyClosed || exit.filled < entry.filled) ? exit : null;
+      return {
+        index, entry, exit: confirmed, needsReview, fullyClosed: fullyClosed && !needsReview,
+        netPnl: entry && confirmed
+          ? netPnl(trade.side, entry.quote * (fullyClosed ? 1 : confirmed.filled / entry.filled), confirmed.quote)
+          : null,
+      };
+    }),
+    sharedExitAllocated: canAllocate && remaining.length > 1,
+    unallocatedExit: unmatched || sharedPending || (shared.filled > 0 && !canAllocate),
   };
 }
