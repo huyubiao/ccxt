@@ -383,6 +383,10 @@ impl Store {
             ],
         )? == 1;
         if inserted {
+            if let (Some(symbol), Some(_)) = (event["symbol"].as_str(), event["roundId"].as_str()) {
+                tx.execute("INSERT OR REPLACE INTO monitor_round(symbol,event,confirmedAt) VALUES (?,?,?)",
+                    params![symbol, event.to_string(), now])?;
+            }
             if event["openingOrder"]["status"] == "drawdown-paused" {
                 tx.execute("INSERT INTO monitor_opening_pause (symbol, until) VALUES (?, ?)
                     ON CONFLICT(symbol) DO UPDATE SET until = excluded.until
@@ -662,6 +666,17 @@ impl Store {
     }
 
     /// Trades whose position may still exist on the exchange.
+    pub fn active_symbols(&self) -> Result<std::collections::HashSet<String>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT DISTINCT symbol FROM trade WHERE status IN ('opening','open','closing')")?;
+        let symbols = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(symbols)
+    }
+
+    pub fn alert_rounds(&self) -> Result<Vec<Value>> {
+        query_json(&*self.db()?, "SELECT json_object('event',json(event),'confirmedAt',confirmedAt) FROM monitor_round", [])
+    }
+
     pub fn active_trades(&self) -> Result<Vec<Value>> {
         Self::read_active_trades(&*self.db()?)
     }
@@ -681,12 +696,24 @@ impl Store {
     }
 
     pub fn recent_trades(&self, limit: i64) -> Result<Vec<Value>> {
-        query_json(
-            &*self.db()?,
+        Self::trade_rows(&*self.db()?, limit, 0)
+    }
+
+    fn trade_rows(db: &Connection, limit: i64, offset: i64) -> Result<Vec<Value>> {
+        query_json(db,
             "SELECT data FROM trade ORDER BY CASE WHEN status IN ('opening', 'open', 'closing') THEN 0 ELSE 1 END,
-                openedAt DESC LIMIT ?",
-            [limit],
+                openedAt DESC, id DESC LIMIT ? OFFSET ?",
+            params![limit, offset],
         )
+    }
+
+    pub(crate) fn trade_page(&self, limit: i64, offset: i64) -> Result<(Vec<Value>, i64)> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let count = tx.query_row("SELECT count(*) FROM trade", [], |row| row.get(0))?;
+        let rows = Self::trade_rows(&tx, limit, offset)?;
+        tx.commit()?;
+        Ok((rows, count))
     }
 
     /// Remove completed trades as one batch. A missing ID is safe to retry.
@@ -775,6 +802,25 @@ pub fn spike_id(event: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trade_pages_cover_all_rows_even_with_equal_open_times() {
+        let store = Store::open_memory().unwrap();
+        for id in 0..105 {
+            store.save_trade(&json!({
+                "id":format!("t{id:03}"),"symbol":"TESTUSDT",
+                "status": if id == 0 { "open" } else { "closed" }, "openedAt":1
+            })).unwrap();
+        }
+        let (mut first, total) = store.trade_page(100, 0).unwrap();
+        let (last, _) = store.trade_page(100, 100).unwrap();
+        assert_eq!(total, 105);
+        assert_eq!(first[0]["id"], "t000");
+        assert_eq!(last.len(), 5);
+        first.extend(last);
+        assert_eq!(first, store.recent_trades(105).unwrap());
+        assert_eq!(first.iter().map(|row| row["id"].as_str().unwrap()).collect::<std::collections::HashSet<_>>().len(), 105);
+    }
 
     #[test]
     fn deletes_finished_trades_atomically_and_accepts_a_retry() {

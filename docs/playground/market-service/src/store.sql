@@ -38,3 +38,15 @@ CREATE INDEX IF NOT EXISTS trade_notification_queue ON trade_notification (deliv
 CREATE TABLE IF NOT EXISTS trade_operation (
     tradeId TEXT PRIMARY KEY, owner TEXT NOT NULL, expiresAt INTEGER NOT NULL
 );
+
+-- A compact checkpoint survives history deletion and service restarts.
+CREATE TABLE IF NOT EXISTS monitor_round (
+    symbol TEXT PRIMARY KEY, event TEXT NOT NULL, confirmedAt INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO monitor_round(symbol,event,confirmedAt)
+SELECT json_extract(a.event,'$.symbol'), a.event, a.confirmedAt FROM monitor_alert a
+WHERE json_extract(a.event,'$.roundId') IS NOT NULL
+  AND json_extract(a.event,'$.symbol') IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM monitor_round r WHERE r.symbol=json_extract(a.event,'$.symbol'))
+ORDER BY EXISTS (SELECT 1 FROM trade t WHERE t.status IN ('opening','open','closing')
+    AND json_extract(t.data,'$.roundId')=json_extract(a.event,'$.roundId')) DESC, a.confirmedAt DESC;

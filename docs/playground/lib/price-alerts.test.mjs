@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   alertDayStart, clampAlertThreshold, DEFAULT_ALERT_OBSERVATION,
   getSpikeSymbols, parseAlertObservation, parseAlertSeconds,
-  recordPriceLevel,
+  recordPriceLevel, restorePriceRound,
   restoreAlertSeconds, restoreAlertThreshold,
 } from "./price-alerts.ts";
 
@@ -71,7 +71,7 @@ test("each upgrade resets the configured deadline and expiry starts a fresh roun
   assert.equal(state.series.latest.level, 1);
 });
 
-test("compounded observation bands ignore declines and restart after returning to the reference", () => {
+test("price retracements and active trades do not restart a confirmed round", () => {
   const state = { samples: [] };
   const observation = { minutes: 8, upPercent: 4 };
   const tick = (time, price) => recordPriceLevel(state, { time, price }, 3, 30, observation);
@@ -89,10 +89,15 @@ test("compounded observation bands ignore declines and restart after returning t
   assert.equal(tick(97000, 101), null);
   assert.equal(tick(98000, 108.16), null);
   assert.equal(tick(99000, 100), null);
-  assert.equal(state.series, undefined);
-  assert.equal(tick(100000, 97), null);
-  assert.equal(tick(101000, 90), null);
-  const next = tick(102000, 92.7);
+  assert.equal(state.series.firstTime, 2000);
+  assert.equal(tick(100000, 90), null);
+  assert.equal(tick(101000, 97), null);
+  const restored = restorePriceRound({ ...state.series.latest, time: 96000, price: 108.16,
+    status: "alerted", roundId: "TEST:1:2000" }, observation);
+  assert.equal(recordPriceLevel(restored, { time: 600000, price: 112.49 }, 3, 30, observation, true).level, 4);
+  assert.equal(restored.series.firstTime, 2000);
+  assert.equal(tick(576000, 90), null);
+  const next = tick(577000, 92.7);
   assert.equal(next.threshold, 3);
   assert.equal(next.originalReference, 90);
 });

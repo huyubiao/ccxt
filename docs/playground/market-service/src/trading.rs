@@ -196,7 +196,7 @@ impl Settings {
         let mut settings = Self {
             mode,
             max_notional: positive("PLAYGROUND_MAX_ORDER_NOTIONAL", default_notional),
-            max_open_trades: positive("PLAYGROUND_MAX_OPEN_TRADES", 3.0) as usize,
+            max_open_trades: positive("PLAYGROUND_MAX_OPEN_TRADES", if mode == Mode::Demo { 6.0 } else { 3.0 }) as usize,
             max_leverage: (positive("PLAYGROUND_MAX_LEVERAGE", 5.0) as u32).clamp(1, 20),
             problem: None,
             api_key: String::new(),
@@ -387,7 +387,18 @@ impl TradeOrder {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PositionCheck {
+    checked_at: i64,
+    expected: f64,
+    // Signed exchange quantity. A failed query has no quantity, including zero.
+    actual: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Trade {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position_check: Option<PositionCheck>,
     pub id: String,
     pub strategy: StrategyRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +450,19 @@ pub struct StrategyRef {
 }
 
 impl Trade {
+    fn clear_position_warning(&mut self) -> bool {
+        let legacy = self.error.as_deref() == Some("交易所持仓数量与分批成交记录不符，等待核对。");
+        if legacy { self.error = None; }
+        self.position_check.take().is_some() || legacy
+    }
+
+    fn warn_position(&mut self, actual: Option<f64>) {
+        self.clear_position_warning();
+        self.position_check = Some(PositionCheck {
+            checked_at: now_ms(), expected: add_entry::expected_position(self), actual,
+        });
+    }
+
     fn hold_expired(&self, now: i64) -> bool {
         self.strategy.id != MARKET_SPIKE_ID && self.deadline.is_some_and(|deadline| now >= deadline)
     }
@@ -473,7 +497,11 @@ type TradeResult<T> = Result<T, String>;
 
 fn public_trade(mut trade: Value) -> Value {
     if let Some(record) = trade.as_object_mut() {
-        record.remove("accountFingerprint");
+        if let Some(Value::String(key)) = record.remove("accountFingerprint") {
+            // Stable local grouping without exposing the stored credential fingerprint.
+            let tag = format!("{:x}", Sha256::digest(format!("trade-report:{key}")));
+            record.insert("accountTag".into(), json!(&tag[..10]));
+        }
         if record.get("strategy").and_then(|strategy| strategy["id"].as_str()) == Some(MARKET_SPIKE_ID) {
             record.insert("deadline".into(), Value::Null);
         }
@@ -588,10 +616,15 @@ impl Trader {
         Ok(())
     }
 
+    pub(crate) fn history_page(&self, offset: i64) -> crate::store::Result<Value> {
+        let (rows, count) = self.store.trade_page(HISTORY_LIMIT, offset)?;
+        let trades: Vec<_> = rows.into_iter().map(public_trade).collect();
+        Ok(json!({"trades":trades, "tradeCount":count}))
+    }
+
     /// Account summary and recent trades for the page.
     pub async fn status(&self) -> Value {
-        let trades: Vec<_> = self.store.recent_trades(HISTORY_LIMIT).unwrap_or_default()
-            .into_iter().map(public_trade).collect();
+        let mut history = self.history_page(0).unwrap_or_else(|_| json!({"trades":[], "tradeCount":null}));
         let account = self.account.read().await;
         let settings = &account.settings;
         json!({
@@ -606,7 +639,8 @@ impl Trader {
                 "maxLeverage": settings.max_leverage,
             },
             "balance": self.balance(account.exchange.as_ref()).await,
-            "trades": trades,
+            "trades": history["trades"].take(),
+            "tradeCount": history["tradeCount"],
         })
     }
 
@@ -831,6 +865,7 @@ impl Trader {
         check_order_guard(trace, "order_guard_after_risk", &guard, EntryStage::Pending)?;
         let now = now_ms();
         let mut trade = Trade {
+            position_check: None,
             id: Uuid::new_v4().to_string(),
             strategy: StrategyRef {
                 id: intent.strategy_id.clone(),
@@ -1106,6 +1141,10 @@ impl Trader {
                 continue;
             }
             let Ok(position) = trade_position(&mut core, &trade).await else {
+                if trade.status == "open" && trade.last_spike_level.is_some() {
+                    trade.warn_position(None);
+                    let _ = self.save(&trade);
+                }
                 continue;
             };
             if position.abs() == 0.0 {
@@ -1168,12 +1207,15 @@ impl Trader {
                                 continue;
                             }
                             Ok(amount) if add_entry::owns_position(&trade, amount) => {}
-                            _ => {
-                                trade.error = Some("交易所持仓数量与分批成交记录不符，等待核对。".into());
+                            result => {
+                                trade.warn_position(result.ok());
                                 let _ = self.save(&trade);
                                 continue;
                             }
                         }
+                    }
+                    if trade.clear_position_warning() {
+                        let _ = self.save(&trade);
                     }
                     let _ = self.setup_automatic_exits(&mut core, &mut trade).await;
                     continue;
@@ -1226,6 +1268,7 @@ impl Trader {
 
     /// Finalize after the position is gone and working exits have been reconciled.
     async fn finish_exchange_exit(&self, core: &mut TradingClient, trade: &mut Trade) {
+        trade.clear_position_warning();
         if let Err(error) = self.cancel_exits(core, trade, None).await {
             trade.status = "closing".into();
             trade.error = Some(format!("仓位已平，仍在核对剩余挂单：{error}"));
@@ -1549,6 +1592,15 @@ async fn place_market(
     ).await
 }
 
+// An empty ticker alone does not establish that trading is suspended.
+fn missing_entry_price(market: &Value) -> &'static str {
+    if market["info"]["status"] == "PENDING_TRADING" {
+        "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。"
+    } else {
+        "未取得有效的最新成交价，已跳过首单。"
+    }
+}
+
 struct FirstEntryCheck<'a> {
     validity: &'a FirstEntryValidity,
     contract: &'a str,
@@ -1566,7 +1618,10 @@ impl FirstEntryCheck<'_> {
             let query = [ExchangeValue::from_json(&json!({"symbol":self.contract}))];
             let quote = typed(core.fapi_public_v2_get_ticker_price(&query)).await?.to_json();
             let last = number(&quote["price"]).filter(|price| *price > 0.0)
-                .ok_or("无法核对最新成交价，跳过首单。")?;
+                .ok_or_else(|| {
+                    let market = ccxt_pro::get_value(&core.markets, &ExchangeValue::from(symbol)).to_json();
+                    missing_entry_price(&market)
+                })?;
             if last <= self.plan.stop {
                 return Err("最新成交价已回到原始参考价或以下，跳过首单。".into());
             }
@@ -1966,6 +2021,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_price_only_reports_a_pending_contract_when_the_market_says_so() {
+        assert_eq!(missing_entry_price(&json!({"info":{"status":"PENDING_TRADING"}})),
+            "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。");
+        for market in [json!({"info":{"status":"TRADING"}}), Value::Null] {
+            assert_eq!(missing_entry_price(&market), "未取得有效的最新成交价，已跳过首单。");
+        }
+    }
+
     #[tokio::test]
     async fn first_entry_checks_latest_prices_and_uses_only_the_remaining_time() {
         let contract = "BTCUSDT";
@@ -1983,6 +2047,7 @@ mod tests {
         for (age, mark, last, expected) in [
             (SPIKE_DEADLINE_MS, 105.0, 105.0, Some(FIRST_ENTRY_EXPIRED)),
             (3_000, 100.0, 105.0, Some("标记价已跌到本批初始止损价，跳过下单。")),
+            (3_000, 105.0, 0.0, Some("未取得有效的最新成交价，已跳过首单。")),
             (3_000, 105.0, 99.0, Some("最新成交价已回到原始参考价或以下，跳过首单。")),
             (3_000, 105.0, 105.0, None),
         ] {
@@ -2067,6 +2132,15 @@ mod tests {
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
         Settings::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn open_trade_limit_depends_on_mode_unless_overridden() {
+        for (mode, default_limit) in [("demo", 6), ("live", 3), ("off", 3)] {
+            let trading_mode = ("PLAYGROUND_TRADING_MODE", mode);
+            assert_eq!(settings(&[trading_mode]).max_open_trades, default_limit);
+            assert_eq!(settings(&[trading_mode, ("PLAYGROUND_MAX_OPEN_TRADES", "2")]).max_open_trades, 2);
+        }
     }
 
     #[test]
@@ -2214,6 +2288,7 @@ mod tests {
     fn trades_round_trip_through_the_store() {
         let store = Store::open_memory().unwrap();
         let trade = Trade {
+            position_check: None,
             id: "test-BTCUSDT-1".into(),
             strategy: StrategyRef { id: MARKET_SPIKE_ID.into(), name: MARKET_SPIKE_NAME.into() },
             round_id: None,
@@ -2253,6 +2328,12 @@ mod tests {
         let loaded: Trade = serde_json::from_value(active[0].clone()).unwrap();
         assert_eq!(loaded.max_round_notional, Some(250.0));
         assert!(loaded.public_value().get("accountFingerprint").is_none());
+        let tag = loaded.public_value()["accountTag"].clone();
+        assert_eq!(tag.as_str().unwrap().len(), 10);
+        assert_eq!(tag, loaded.public_value()["accountTag"]);
+        let mut other = loaded.clone();
+        other.account_fingerprint = Some("different fingerprint".into());
+        assert_ne!(tag, other.public_value()["accountTag"]);
         assert_eq!(loaded.deadline, Some(2));
         assert!(loaded.public_value()["deadline"].is_null());
         assert_eq!(loaded.pending_close_reason(3), None);

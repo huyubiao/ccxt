@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/basePath";
 import { formatMarketAmount, formatMarketPriceRange, fullMarketNumber, marketNumberFormatter } from "@/lib/market-number";
-import { readMarketResponse } from "@/lib/market-response";
+import { marketRequestError, readMarketResponse } from "@/lib/market-response";
 import {
   LIQUIDATION_INTERVAL_MS, LIQUIDATION_REFRESH_MS, LIQUIDATION_RISK_BAND_SHARES, MARK_RANGE_MIN_COUNT,
   type LiquidationLevels, type LiquidationRiskBand,
@@ -341,7 +341,7 @@ export default function CoinLiquidations({ symbol }: { symbol: string }) {
         setData(snapshot);
         setError(null);
       } catch (error) {
-        if (!request.signal.aborted) setError(error instanceof Error ? error.message : unavailable);
+        if (!request.signal.aborted) setError(marketRequestError(error, "强平风险图更新"));
       } finally {
         if (!request.signal.aborted) timer = setTimeout(refresh, LIQUIDATION_REFRESH_MS);
       }

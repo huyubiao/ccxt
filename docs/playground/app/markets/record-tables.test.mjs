@@ -12,7 +12,7 @@ const hooks = registerHooks({
       return nextResolve(new URL(`../../${specifier.slice(2)}.ts`, import.meta.url).href, context);
     }
     if (/\.tsx?$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !extname(specifier)) {
-      return nextResolve(`${specifier}.ts`, context);
+      return nextResolve(specifier === "./record-dialog" ? "./record-dialog.tsx" : `${specifier}.ts`, context);
     }
     return nextResolve(specifier, context);
   },
@@ -34,8 +34,10 @@ const { default: AlertRecords, AlertScoreDetails } = await import("./alert-recor
 const { default: TradeRecords, PositionControls, TradeDetails } = await import("./trade-records.tsx");
 const { default: BinanceSettings } = await import("./binance-settings.tsx");
 const { default: StrategyRuntimeStatus } = await import("./strategy-runtime-status.tsx");
-const { mergeAlertHistory, retainSpikeRecords } = await import("../../lib/alert-history.ts");
+const { mergeAlertHistory, retainSpikeRecords, relatedTrade, matchesRecord } = await import("../../lib/alert-history.ts");
 const { tradeExecution } = await import("../../lib/trading-types.ts");
+const { describeTradingError, formatTradingError } = await import("../../lib/trading-error.ts");
+const { marketRequestError } = await import("../../lib/market-response.ts");
 hooks.deregister();
 
 function renderAlertScore(row, trades = []) {
@@ -115,6 +117,69 @@ for (const [label, Component, props, columns] of cases) {
     if (columns[0] === "全选") assert.match(html, /<input[^>]*disabled=""[^>]*>/);
   });
 }
+
+test("find the exact round and use Beijing dates across midnight", () => {
+  const at = Date.parse("2026-12-13T16:00:00Z");
+  const open = { id: "open", status: "open", strategy: { id: "market-spike" }, symbol: "PORTALUSDT", roundId: "today" };
+  const trades = [{ ...open, id: "previous", roundId: "earlier", status: "closed" }, open];
+  const row = { symbol: open.symbol, time: at, roundId: open.roundId, level: 1, status: "alerted",
+    threshold: 4.1, change: 4.11, previous: 0.01851, price: 0.01927, seconds: 30 };
+  assert.equal(relatedTrade(row, trades), open);
+  assert.equal(relatedTrade({ ...row, roundId: undefined }, trades), undefined);
+  assert.equal(relatedTrade({ ...row, openingOrder: { tradeId: "gone" } }, trades), undefined);
+  assert.equal(relatedTrade({ ...row, symbol: "BTCUSDT" }, trades), undefined);
+  assert.equal(matchesRecord(row.symbol, at, " portal/usdt ", "2026-12-14"), true);
+  assert.equal(matchesRecord(row.symbol, at - 1, "portal", "2026-12-14"), false);
+  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, trades, records: [row], onViewTrade() {} }));
+  assert.match(html, /搜索告警交易对/);
+  assert.match(html, /仅看进行中/);
+  assert.match(html, /持仓中 · 查看下单/);
+  const list = renderToStaticMarkup(createElement(TradeRecords, { trades: [{ ...open, orders: [], openedAt: at }],
+    activeMode: "demo", alerts: [row, { ...row, roundId: "earlier" }], onViewAlerts() {} }));
+  assert.match(list, /关联告警（1）/);
+  assert.match(list, /开仓日期/);
+});
+
+test("only a confirmed addition at this alert time supersedes an unknown submission", () => {
+  const row = { symbol: "PORTALUSDT", time: 123, continuation: {
+    status: "unknown", addition: true, tradeId: "x", error: "补仓成交待币安核对。",
+  } };
+  const order = { kind: "add-entry", status: "filled", increaseTrigger: { alertTime: 123 },
+    execution: { filled: 1, quote: 2 } };
+  const trade = { id: "x", symbol: row.symbol, strategy: { id: "market-spike" }, orders: [order] };
+  const html = renderAlertScore(row, [trade]);
+  assertScoreMetric(html, "结果", "已补仓");
+  assertScoreMetric(html, "核对前状态", row.continuation.error);
+  assertScoreMetric(renderAlertScore({ ...row, time: 222 }, [trade]), "结果", "下单结果待核对");
+  assertScoreMetric(renderAlertScore(row, [{ ...trade, orders: [{ ...order, execution: null }] }]), "结果", "下单结果待核对");
+});
+
+test("stop history separates changes from replacements and failed requests", () => {
+  const entry = { kind: "entry", status: "filled", amount: 10, execution: { filled: 10, quote: 100 },
+    spikeExit: { level: 1, stop: 9, triggerTime: 1000 }, spikeSplit: { trend: 4, takeProfit: 2 } };
+  const stop = { kind: "stop-loss", entryIndex: 0, spikeTrendStop: true, triggerPrice: 9, amount: 4,
+    exchangeId: "a", time: 1010, status: "canceled" };
+  const trade = { status: "open", strategy: { id: "market-spike" }, side: "long",
+    spikeTrend: { drawdownPercent: 4.1, highestClose: 10 }, orders: [entry, stop,
+      { ...stop, time: 1020 }, { ...stop, triggerPrice: 9.8, status: "failed" },
+      { ...stop, triggerPrice: 9.59, time: 5000, status: "placed" }] };
+  const html = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.match(html, /趋势止损.*1 次.*9 → 9.59/);
+  assert.match(html, /最高收盘标记价.*10.*4.1%/);
+  assert.match(html, /08:00:05/);
+});
+
+test("rounds collapse before filtering, keeping separate symbols and independent rounds", () => {
+  const first = { symbol: "ATUSDT", time: 1, level: 1, price: 105, previous: 100, change: 5,
+    threshold: 5, roundId: "r", seconds: 30, status: "alerted" };
+  const records = [first, { ...first, time: 2, level: 4 }, { ...first, time: 3, level: 2 },
+    { ...first, time: 4, roundId: "other" }, { ...first, symbol: "BTCUSDT" }];
+  const html = renderToStaticMarkup(createElement(AlertRecords, { ...emptyRecords, records }));
+  assert.equal((html.match(/<th scope="row">/g) ?? []).length, 3);
+  assert.match(html, /4 级/);
+  assert.doesNotMatch(html, /2 级/);
+  assert.match(html, /详情（3 条）/);
+});
 
 test("alert history keeps and displays the latest 1000 distinct triggers", () => {
   const spike = { symbol: "BTCUSDT", level: 1, price: 105, previous: 100, change: 5,
@@ -233,6 +298,78 @@ test("a saved failure stays readable without a score, observation or linked trad
     assert.ok(html.includes(`>${reason}<`), html);
     if (error.includes("Invalid symbol")) assertScoreMetric(html, "原始错误", error);
   }
+});
+
+test("both lists explain a skipped entry before the user opens the details", () => {
+  const error = "开仓失败：无法核对最新成交价，跳过首单。";
+  const trade = { id: "x", symbol: "EDENUSDT", roundId: "round", strategy: { id: "market-spike" },
+    openedAt: 1, mode: "demo", side: "long", status: "failed", error, orders: [] };
+  const row = { symbol: trade.symbol, roundId: "round", time: 1, threshold: 5, change: 5, previous: 1, price: 1.05,
+    status: "alerted", openingOrder: { status: "failed", error } };
+  const props = { trades: [trade], activeMode: "demo", records: [row] };
+  for (const component of [TradeRecords, AlertRecords]) {
+    const html = renderToStaticMarkup(createElement(component, props));
+    assert.match(html, /已跳过开仓/);
+    assert.match(html, /模拟盘没有返回有效的最新成交价。可能是合约未开放交易、暂无成交，或接口返回的价格为空、小于等于 0 或格式异常。/);
+    assert.doesNotMatch(html, /开仓失败|下单失败|尚未开放交易/);
+  }
+  const details = renderAlertScore(row, [trade]);
+  assertScoreMetric(details, "原始错误", error);
+  assert.match(details, /未提交/);
+  const pending = "开仓失败：合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。";
+  const known = formatTradingError(pending, { mode: "demo" });
+  assert.match(known, /模拟盘合约尚未开放交易/);
+  assert.doesNotMatch(known, /可能/);
+  const missing = "开仓失败：未取得有效的最新成交价，已跳过首单。";
+  assert.equal(formatTradingError(missing, { mode: "demo" }), formatTradingError(error, { mode: "demo" }));
+  assert.match(formatTradingError(missing, { mode: "live" }), /实盘没有返回有效的最新成交价。可能/);
+  assert.match(renderAlertScore(row), /当前交易环境没有返回有效的最新成交价。可能/);
+  const tradeDetails = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  for (const html of [tradeDetails, details]) {
+    assert.match(html, /可能是合约未开放交易、暂无成交/);
+    assert.match(html, /首单未提交到币安/);
+  }
+  assert.doesNotMatch(formatTradingError(error, { mode: "live" }), /模拟盘/);
+  assert.equal(describeTradingError("开仓结果待币安核对：RequestTimeout").skipped, false);
+  assert.match(describeTradingError("开仓结果待币安核对：RequestTimeout").hint, /重复下单/);
+});
+
+test("exchange limits include actual prices, preserve codes in details and avoid guessing unknown prices", () => {
+  const error = "开仓失败：Limit price can't be higher than 0.0226783.（-4016）";
+  const trade = { id: "x", symbol: "JOEUSDT", openedAt: 1, mode: "demo", strategy: { id: "market-spike" },
+    side: "long", status: "failed", amount: 1, notional: 1, error,
+    orders: [{ kind: "entry", side: "buy", status: "failed", amount: 1, limitPrice: 0.02337 }] };
+  const props = { trades: [trade], activeMode: "demo" };
+  const table = renderToStaticMarkup(createElement(TradeRecords, props));
+  assert.match(table, /限价 0.02337 高于币安上限 0.0226783/);
+  const detail = renderToStaticMarkup(createElement(TradeDetails, { trade, execution: tradeExecution(trade) }));
+  assert.match(detail, /-4016/);
+  assert.match(formatTradingError("Limit price can't be lower than 1.2300. (-4024)"), /低于币安下限 1.2300/);
+  assert.match(formatTradingError("-4016"), /价格.*上限/);
+  assert.match(formatTradingError("限价平仓失败：InvalidOrder"), /限价平仓失败：订单参数/);
+  assert.match(formatTradingError("下单失败：-4023"), /数量步长/);
+  assert.equal(formatTradingError("账户已切换，请刷新。"), "账户已切换，请刷新。");
+});
+
+test("risk limits and missing contracts explain why nothing was submitted", () => {
+  for (const [error, expected] of [
+    ["进行中的交易已达上限 3 笔（PLAYGROUND_MAX_OPEN_TRADES）。", "进行中的交易已达 3 笔上限"],
+    ["交易客户端中找不到 STAR/USDT:USDT。", "当前交易环境的合约列表中没有 STAR/USDT:USDT"],
+    ["开仓超时：价格触发后 6 秒内未能提交订单。", "信号触发后 6 秒内未能提交首单"],
+  ]) {
+    const html = renderAlertScore({ openingOrder: { status: "failed", error } });
+    assertScoreMetric(html, "结果", "已跳过开仓");
+    assertScoreMetric(html, "原因", expected);
+    assertScoreMetric(html, "原始错误", error);
+  }
+  assert.equal(describeTradingError("平仓失败：标记价已跌到本批初始止损价，跳过下单。").skipped, false);
+  assert.equal(describeTradingError("补仓失败：交易客户端中找不到 STAR/USDT:USDT。").skipped, false);
+});
+
+test("local connection errors distinguish missing replies from exchange rejections", () => {
+  assert.match(marketRequestError(new TypeError("Failed to fetch"), "读取行情"), /读取行情.*连接/);
+  assert.match(marketRequestError(new DOMException("Timed out", "TimeoutError"), "市价平仓", true), /市价平仓.*超时.*核对/);
+  assert.equal(marketRequestError(new Error("已有挂单"), "市价平仓", true), "市价平仓：已有挂单");
 });
 
 test("a rejected demo IOC shows the same reason in the trade record and first-alert score", () => {
@@ -448,7 +585,7 @@ test("trade rows show confirmed fills and combined fees with details collapsed",
   assert.match(html, /平仓<\/small>108/);
   assert.match(html, />0\.104<\/td>/);
   assert.match(html, /\+7\.896/);
-  assert.match(html, /aria-expanded="false">详情/);
+  assert.match(html, /aria-haspopup="dialog">详情/);
   assert.doesNotMatch(html, /止损 \/ 止盈触发价|>订单明细</);
 });
 
@@ -591,4 +728,39 @@ test("while signed out, only demo and live can be selected for login", () => {
   assert.match(html, />登录<\/button>/);
   assert.deepEqual([...html.matchAll(/<option value="([^"]+)"/g)].map(([, value]) => value), ["demo", "live"]);
   assert.equal((html.match(/type="password"/g) ?? []).length, 2);
+});
+
+test("trade report defaults to all strategies and accounts across pages and hides incomplete totals", () => {
+  const trades = Array.from({ length: 12 }, (_, i) => ({
+    id: String(i), symbol: "TESTUSDT", side: "long", status: "closed", openedAt: i + 1,
+    mode: i ? "demo" : "live", accountTag: i ? "abcdef" : "ghijkl",
+    strategy: { id: i ? "a" : "b", name: i ? "策略一" : "策略二" },
+    orders: [{ kind: "entry", execution: { filled: 1, quote: 100 } }, { kind: "exit", execution: { filled: 1, quote: 110 } }],
+  }));
+  const render = (historyNotice) => renderToStaticMarkup(createElement(TradeRecords, { trades, historyNotice }));
+  const html = render();
+  for (const text of ["全部策略", "策略一", "策略二", "开仓开始日期", "开仓结束日期", "全部账户", "模拟盘 · abcdef", "实盘 · ghijkl",
+    "模拟盘与实盘合计", "累计盈利", "累计亏损", "已平仓净盈亏 · 12 笔", "+118.74", "100.00%", "12 盈 · 0 亏 · 0 平"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(render("加载中"), /已实现净盈亏/);
+  trades.push({ ...trades[0], id: "warning", status: "open", error: "持仓数量待核对", orders: [] });
+  assert.match(render(), /TESTUSDT 有持仓告警/);
+});
+
+test("position warning distinguishes direction, missing exchange data, legacy and resolved checks", () => {
+  const trade = { id: "at", mode: "demo", status: "open", side: "long", symbol: "ATUSDT",
+    strategy: { id: "market-spike" }, orders: [], openedAt: 1, error: null };
+  const render = (actual) => renderToStaticMarkup(createElement(TradeRecords, {
+    trades: [{ ...trade, positionCheck: actual === undefined ? undefined : { checkedAt: 100, expected: 393, actual } }],
+  }));
+  const more = render(523);
+  for (const text of ["币安比本地多 130 AT", "本地应剩 393 AT", "币安返回 523 AT", "核对时间", "暂缓自动调整保护单"]) {
+    assert.ok(more.includes(text), text);
+  }
+  assert.match(render(261), /币安比本地少 132 AT/);
+  assert.match(render(-393), /持仓方向与本地记录相反/);
+  assert.match(render(null), /未能读取币安持仓数量/);
+  assert.doesNotMatch(render(null), /持仓数量不一致|币安返回 0/);
+  assert.doesNotMatch(render(), /持仓核对/);
+  trade.error = "交易所持仓数量与分批成交记录不符，等待核对。";
+  assert.match(render(), /旧记录未保存币安数量/);
 });

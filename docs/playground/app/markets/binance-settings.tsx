@@ -1,7 +1,9 @@
 "use client";
 
 import { Fragment, useState, type FormEvent } from "react";
+import { formatTradingError } from "@/lib/trading-error";
 import { tradingModeLabels, type TradingAccountRequest, type TradingLoginMode, type TradingStatus } from "@/lib/trading-types";
+import { marketRequestError } from "@/lib/market-response";
 import styles from "./markets.module.css";
 
 export default function BinanceSettings({ availability, status, error, onChange }: {
@@ -25,7 +27,8 @@ export default function BinanceSettings({ availability, status, error, onChange 
       await onChange(request);
       setResult({ error: false, text: request.action === "login" ? "币安账号已登录。" : "币安账号已登出。" });
     } catch (caught) {
-      setResult({ error: true, text: caught instanceof Error ? caught.message : "无法更改币安账号状态。" });
+      const action = request.action === "login" ? `登录币安${tradingModeLabels[request.mode]}` : "登出币安账号";
+      setResult({ error: true, text: formatTradingError(marketRequestError(caught, action), { mode }) });
     } finally {
       setPending(false);
     }
@@ -46,9 +49,9 @@ export default function BinanceSettings({ availability, status, error, onChange 
         <p role="status">{enabled ? `已登录 ${tradingModeLabels[status.mode]}` : status ? "尚未登录" : "正在读取币安账号状态…"}
           {status?.balance && "available" in status.balance && status.balance.available !== null && ` · 可用 ${status.balance.available} USDT`}
         </p>
-        {status?.problem && <p role="alert">{status.problem}</p>}
-        {status?.balance && "error" in status.balance && <p role="alert">余额读取失败：{status.balance.error}</p>}
-        {error && <p role="alert">{error}</p>}
+        {status?.problem && <p role="alert">{formatTradingError(status.problem, { mode: status.mode })}</p>}
+        {status?.balance && "error" in status.balance && <p role="alert">余额读取失败：{formatTradingError(status.balance.error, { mode: status.mode })}</p>}
+        {error && <p role="alert">{formatTradingError(error)}</p>}
         {status && (enabled ? (
           <div className={styles.monitorForm}>
             <button type="button" disabled={!canChange || logoutBlocked}

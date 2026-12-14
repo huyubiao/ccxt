@@ -5,7 +5,7 @@ import MarketMonitor from "./market-monitor";
 import Logo from "@/components/Logo";
 import { apiUrl } from "@/lib/basePath";
 import { formatMarketAmount, fullMarketNumber, marketNumberFormatter } from "@/lib/market-number";
-import { readMarketResponse } from "@/lib/market-response";
+import { marketRequestError, readMarketResponse } from "@/lib/market-response";
 import {
   exchangeLabels, getContractCoins, marketExchanges, marketKinds, type MarketExchange, type MarketInstrument,
   type MarketKind, type MarketListing, type MarketQuote, type MarketVolume, type VolumeWindow,
@@ -246,7 +246,7 @@ function PairData({ pair }: { pair: MarketInstrument }) {
         setQuote(body);
         setError(null);
       } catch (error) {
-        if (!request.signal.aborted) setError(error instanceof Error ? error.message : "无法获取行情。");
+        if (!request.signal.aborted) setError(marketRequestError(error, `${symbol} 行情更新`));
       } finally {
         if (!request.signal.aborted) timer = setTimeout(fetchQuote, 10000);
       }

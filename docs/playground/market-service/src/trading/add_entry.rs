@@ -209,14 +209,18 @@ impl Trader {
     }
 }
 
-pub(super) fn owns_position(trade: &Trade, position: f64) -> bool {
+pub(super) fn expected_position(trade: &Trade) -> f64 {
     let exited: f64 = trade
         .orders
         .iter()
         .filter(|order| !matches!(order.kind.as_str(), "entry" | ADD_ENTRY))
         .map(super::TradeOrder::filled_amount)
         .sum();
-    let expected = trade.amount - exited;
+    trade.amount - exited
+}
+
+pub(super) fn owns_position(trade: &Trade, position: f64) -> bool {
+    let expected = expected_position(trade);
     position * trade.side.sign() > 0.0 && (expected - position.abs()).abs() <= trade.amount * 1e-8
 }
 
@@ -437,6 +441,24 @@ mod tests {
         assert_eq!(trade.orders[4].amount, 0.09);
         assert!(trader.submit_scored_increase("test", "BTCUSDT:1:1000", trigger, 80.0, |_| Ok(())).await.unwrap().is_none());
         server.abort();
+    }
+
+    #[test]
+    fn position_warning_distinguishes_unavailable_from_mismatch_and_clears_in_isolation() {
+        let mut trade = demo_trade();
+        trade.error = Some("交易所持仓数量与分批成交记录不符，等待核对。".into());
+        assert!(trade.clear_position_warning());
+        assert!(trade.error.is_none());
+        trade.error = Some("other warning".into());
+        trade.warn_position(Some(1.5));
+        assert_eq!(trade.public_value()["positionCheck"]["expected"], 2.0);
+        assert_eq!(trade.public_value()["positionCheck"]["actual"], 1.5);
+        trade.warn_position(None);
+        assert!(trade.public_value()["positionCheck"]["actual"].is_null());
+        assert!(trade.clear_position_warning());
+        assert!(!trade.clear_position_warning());
+        assert!(trade.public_value().get("positionCheck").is_none());
+        assert_eq!(trade.error.as_deref(), Some("other warning"));
     }
 
     #[test]

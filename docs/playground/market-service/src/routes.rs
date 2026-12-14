@@ -602,10 +602,19 @@ async fn notification_send(
     notification_response(code, status)
 }
 
-async fn trading_status(State(state): State<Service>) -> Response {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TradeQuery {
+    history_offset: Option<u32>,
+}
+
+async fn trading_status(State(state): State<Service>, Query(query): Query<TradeQuery>) -> Response {
     let Some(trader) = state.trader else {
         return no_store(error(StatusCode::FORBIDDEN, "下单仅在本地设置模式下可用。"));
     };
+    if let Some(offset) = query.history_offset {
+        return store_response(move || trader.history_page(i64::from(offset)), "无法读取历史下单记录。").await;
+    }
     no_store(Json(trader.status().await).into_response())
 }
 

@@ -1,13 +1,14 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { SPIKE_RECORD_LIMIT, spikeStatusLabels, type AlertHistoryRow } from "@/lib/alert-history";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { matchesRecord, relatedTrade, SPIKE_RECORD_LIMIT, spikeStatusLabels, type AlertHistoryRow } from "@/lib/alert-history";
 import { apiUrl } from "@/lib/basePath";
 import type { ContinuationResult, OpeningOrder } from "@/lib/background-monitor-types";
 import { formatMarketAmount, formatMarketPriceRange, marketNumberFormatter } from "@/lib/market-number";
 import { alertDayStart, spikeKey, type SpikeIdentity } from "@/lib/price-alerts";
-import { formatTradingError } from "@/lib/trading-error";
-import type { Trade } from "@/lib/trading-types";
+import { describeTradingError, formatTradingError } from "@/lib/trading-error";
+import { confirmedExecution, isTradeActive, type Trade } from "@/lib/trading-types";
 import { useRecordSelection } from "./use-record-selection";
 import { useRememberedDetails } from "./use-remembered-details";
+import RecordDialog from "./record-dialog";
 import styles from "./markets.module.css";
 
 const formatTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium" });
@@ -36,10 +37,22 @@ const protectionFailurePrefix = "自动保护单设置失败：";
 function continuationFailure(row: AlertHistoryRow, trades: readonly Trade[]) {
   const result = row.continuation;
   if (!result) return;
+  // A saved alert may predate reconciliation of the IOC fill.
+  if (result.status === "unknown" && result.addition) {
+    const order = relatedTrade(row, trades)?.orders.find((item) =>
+      item.kind === "add-entry" && item.increaseTrigger?.alertTime === row.time);
+    if (order?.status === "filled" && confirmedExecution(order)) {
+      return { label: "已补仓", reason: "下单记录已确认补仓成交", reconciled: true };
+    }
+  }
   const label = continuationLabels[result.status];
   const error = result.error?.trim();
   if (!error) return;
-  if (!error.startsWith(protectionFailurePrefix)) return { label, reason: formatTradingError(error) };
+  if (!error.startsWith(protectionFailurePrefix)) {
+    const trade = result.tradeId ? trades.find((item) => item.id === result.tradeId) : undefined;
+    const issue = describeTradingError(error, { mode: trade?.mode, opening: !result.addition });
+    return { label: issue.skipped ? "已跳过开仓" : label, reason: issue.message, hint: issue.hint };
+  }
 
   const raw = error.slice(protectionFailurePrefix.length);
   // Older alerts have a round ID but did not save the failed order's kind or price.
@@ -130,13 +143,17 @@ function ScoreBreakdown({ score, usesFirstAlert }: { score: Score; usesFirstAler
       </>}
     </ScoreGroup>
   </div>;
-}function continuationLabel(result?: ContinuationResult) {
+}
+
+function continuationLabel(result?: ContinuationResult) {
   if (!result) return "走势观察";
   return result.addition && result.status === "ordered" ? "已补仓" : continuationLabels[result.status];
 }
 
 function ContinuationCell({ row, trades, onOpen }: { row: AlertHistoryRow; trades: readonly Trade[]; onOpen: () => void }) {
   const { continuation: result, openingOrder } = row;
+  const opening = openingOrderDetails(row, trades);
+  const protection = row.protectionError ?? result?.protectionError;
   const failure = continuationFailure(row, trades);
   const label = failure?.label ?? continuationLabel(result);
   const { score, side } = result ?? {};
@@ -145,16 +162,21 @@ function ContinuationCell({ row, trades, onOpen }: { row: AlertHistoryRow; trade
     <button type="button" className={styles.alertScoreButton} aria-haspopup="dialog" title="查看评分详情" onClick={onOpen}>
       <span>{score && <><strong>{score.total} 分</strong> · {side === "long" ? "做多" : "做空"} · </>}{label}</span>
     </button>
-    {openingOrder && <span>{openingOrderDetails(row, trades)?.label}</span>}
-    {failure && <span className={styles.alertFailureReason}>{failure.reason}</span>}
+    {opening && opening.label !== label && <span>{opening.label}</span>}
+    {openingOrder?.status === "drawdown-paused" && openingOrder.pausedUntil != null &&
+      <span className={styles.alertFailureReason} data-warning="true">暂停至 {formatTime.format(openingOrder.pausedUntil)}</span>}
+    {opening?.reason && opening.reason !== failure?.reason && !opening.fill && openingOrder?.status !== "drawdown-paused" &&
+      <span className={styles.alertFailureReason} data-warning={opening.skipped || openingOrder?.status === "unknown"}>{opening.reason.replace(/^开仓失败：/, "")}</span>}
+    {failure && !failure.reconciled && <span className={styles.alertFailureReason} data-warning={result?.status !== "failed"}>{failure.reason}</span>}
+    {protection && protection !== result?.error &&
+      <span className={styles.alertFailureReason}>更新止损失败：{formatTradingError(protection, { protection: true })}</span>}
   </div>;
 }
 
 function openingOrderDetails(row: AlertHistoryRow, trades: readonly Trade[]) {
   const order = row.openingOrder;
   if (!order) return;
-  const trade = order.status === "drawdown-paused" ? undefined : trades.find((trade) => trade.strategy.id === "market-spike" && trade.symbol === row.symbol &&
-    (order.tradeId ? trade.id === order.tradeId : row.roundId && trade.roundId === row.roundId));
+  const trade = order.status === "drawdown-paused" ? undefined : relatedTrade(row, trades);
   const entry = trade?.orders.find(({ kind }) => kind === "entry");
   const fill = entry?.execution;
   let label = openingLabels[order.status];
@@ -163,9 +185,12 @@ function openingOrderDetails(row: AlertHistoryRow, trades: readonly Trade[]) {
     label = openingLabels.failed;
   }
   if (entry && fill) label = fill.filled < entry.amount - entry.amount * 1e-8 ? "IOC 部分成交" : openingLabels.ordered;
-  const error = trade?.error ?? order.error ?? entry?.error;
-  const reason = error ? formatTradingError(error, { mode: trade?.mode }) : undefined;
-  return { label, fill, entry, reason, rawError: reason !== error ? error : undefined };
+  // A later stop or exit error must not be attributed to a filled entry.
+  const error = (fill ? undefined : trade?.error) ?? order.error ?? entry?.error;
+  const issue = error ? describeTradingError(error, { mode: trade?.mode, opening: true, limitPrice: entry?.limitPrice ?? order.limitPrice }) : undefined;
+  if (!fill && issue?.skipped) label = "已跳过开仓";
+  return { label, fill, entry, reason: issue?.message, hint: issue?.hint, skipped: issue?.skipped,
+    rawError: issue?.message !== error ? error : undefined };
 }
 
 export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trades: readonly Trade[] }) {
@@ -183,7 +208,8 @@ export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trade
       {(score || side) && <ScoreMetric label="方向">{side === "long" ? "做多" : "做空"}</ScoreMetric>}
       <ScoreMetric label="结果">{failure?.label ?? continuationLabel(result)}</ScoreMetric>
     </dl>
-    {failure && <div className={styles.alertScoreFailure}>{failure.reason}</div>}
+    {failure && <div className={failure.reconciled ? undefined : styles.alertScoreFailure}>{failure.reason}</div>}
+    {failure?.hint && failure.hint !== opening?.hint && <div>{failure.hint}</div>}
     {score && <ScoreBreakdown score={score} usesFirstAlert={row.observationMinutes !== undefined} />}
     {openingOrder && opening && <ScoreGroup title={openingOrder.status === "drawdown-paused" ? "开仓保护" : "首报 IOC 开仓"}>
       <ScoreMetric label="结果">{opening.label}</ScoreMetric>
@@ -194,6 +220,7 @@ export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trade
       {openingOrder.limitPrice != null && <ScoreMetric label="买入限价">{formatPrice(openingOrder.limitPrice)} USDT</ScoreMetric>}
       {opening.fill && <ScoreMetric label="实际成交">{opening.fill.filled} / {opening.entry?.amount}</ScoreMetric>}
       {opening.reason && <ScoreMetric label="原因">{opening.reason}</ScoreMetric>}
+      {opening.hint && <ScoreMetric label="处理提示">{opening.hint}</ScoreMetric>}
       {opening.rawError && <ScoreMetric label="原始错误">{opening.rawError}</ScoreMetric>}
     </ScoreGroup>}
     {(plannedNotional != null || protectionError || failure?.followUp || failure?.retries || rawError) &&
@@ -203,49 +230,73 @@ export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trade
         {protectionError && protectionReason !== protectionError && <ScoreMetric label="止损原始错误">{protectionError}</ScoreMetric>}
         {failure?.followUp && <ScoreMetric label="后续处理">{failure.followUp}</ScoreMetric>}
         {failure?.retries && <ScoreMetric label="平仓重试">{failure.retries}</ScoreMetric>}
-        {rawError && <ScoreMetric label="原始错误">{rawError}</ScoreMetric>}
+        {rawError && <ScoreMetric label={failure?.reconciled ? "核对前状态" : "原始错误"}>{rawError}</ScoreMetric>}
       </ScoreGroup>}
   </div>;
 }
 
-function AlertScoreDialog({ row, trades, onClose }: { row: AlertHistoryRow; trades: readonly Trade[]; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  useEffect(() => { dialog.current?.showModal(); }, []);
+function roundKey(row: AlertHistoryRow) {
+  return row.roundId ? JSON.stringify([row.symbol, row.roundId]) : spikeKey(row);
+}
 
-  return <dialog ref={dialog} className={styles.alertScoreDialog} aria-labelledby={titleId} onClose={onClose}>
-    <header className={styles.alertScoreHeader}>
-      <div>
-        <h3 id={titleId}>评分详情</h3>
-        <div><strong>{row.symbol}</strong><time dateTime={new Date(row.time).toISOString()}>{formatTime.format(row.time)}</time></div>
-      </div>
-      <button type="button" onClick={() => dialog.current?.close()}>关闭</button>
-    </header>
+function AlertScoreDialog({ rows, trades, onClose }: { rows: AlertHistoryRow[]; trades: readonly Trade[]; onClose: () => void }) {
+  const row = rows[0];
+  return <RecordDialog onClose={onClose} title={row.symbol + " · 告警详情"}
+    subtitle={<>最高 {row.level} 级 · {formatTime.format(row.time)} · 本轮 {rows.length} 条</>}>
     <AlertScoreDetails row={row} trades={trades} />
-  </dialog>;
+    {rows.length > 1 && <div className={styles.alertScoreBody}>
+      <strong>本轮历史告警</strong>
+      {rows.slice(1).map((prior) => <details key={spikeKey(prior)} className={styles.relatedAlert}>
+        <summary>{prior.level} 级 · {formatTime.format(prior.time)} · 触发价 {prior.price} USDT</summary>
+        <AlertScoreDetails row={prior} trades={trades} />
+      </details>)}
+    </div>}
+  </RecordDialog>;
 }
 
 function dayKey({ symbol, time }: AlertHistoryRow) {
   return JSON.stringify([alertDayStart(time), symbol]);
 }
 
-export default function AlertRecords({ records, trades = [], canDelete, onDelete }: {
+export default function AlertRecords({ records, trades = [], canDelete, onDelete, onViewTrade }: {
+  onViewTrade?: (trade: Trade) => void;
   records: readonly AlertHistoryRow[];
   trades?: readonly Trade[];
   canDelete: boolean;
   onDelete: (records: readonly SpikeIdentity[]) => Promise<void>;
 }) {
   const details = useRememberedDetails("alert-records");
+  const [symbol, setSymbol] = useState("");
+  const [date, setDate] = useState("");
+  const [level, setLevel] = useState("");
+  const [scope, setScope] = useState("");
+  const rounds = new Map<string, AlertHistoryRow[]>();
+  for (const row of records) {
+    const key = roundKey(row);
+    const group = rounds.get(key) ?? [];
+    group.push(row);
+    rounds.set(key, group);
+  }
+  const members = (row: AlertHistoryRow) => rounds.get(roundKey(row))!;
+  const highest = Array.from(rounds.values(), (rows) => rows.sort((a, b) => b.level - a.level || b.time - a.time)[0])
+    .sort((a, b) => b.time - a.time);
+  const linked = new Map(highest.map((row) => [row, members(row).map((item) => relatedTrade(item, trades)).find(Boolean)]));
+  const levels = [...new Set(highest.map((row) => row.level))].sort((a, b) => a - b);
+  const filtered = highest.filter((row) => {
+    const trade = linked.get(row);
+    return matchesRecord(row.symbol, row.time, symbol, date) && (!level || row.level === Number(level)) &&
+      (!scope || (scope === "active" ? trade && isTradeActive(trade) : scope === "linked" ? trade : members(row).some((item) => item.openingOrder)));
+  });
   const { selected, count, deleting, error, deletedCount, allSelected, partlySelected, select, selectAll, deleteSelected } =
-    useRecordSelection(records, spikeKey, {
-      label: "告警记录", canDelete, onDelete: (rows) => onDelete(rows.map(({ symbol, time, threshold }) => ({ symbol, time, threshold }))),
+    useRecordSelection(filtered, spikeKey, {
+      label: "告警记录", canDelete, confirmation: " 将一并删除所选轮次的首报及升级记录，不影响持仓。",
+      onDelete: (rows) => onDelete(rows.flatMap(members).map(({ symbol, time, threshold }) => ({ symbol, time, threshold }))),
     });
   const cache = useRef(new Map<string, number>());
   const [opens, setOpens] = useState<ReadonlyMap<string, number>>(new Map());
   const [scoreRow, setScoreRow] = useState<AlertHistoryRow>();
-  const scoreKey = scoreRow && spikeKey(scoreRow);
-  const visibleScoreRow = scoreKey ? records.find((row) => spikeKey(row) === scoreKey) ?? scoreRow : undefined;
-  const keys = JSON.stringify([...new Set(records.map(dayKey))].sort().reverse());
+  const visibleRound = scoreRow && rounds.get(roundKey(scoreRow));
+  const keys = JSON.stringify([...new Set(filtered.map(dayKey))].sort().reverse());
 
   useEffect(() => {
     if (!details.open) return;
@@ -288,11 +339,32 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
         <h4>告警记录 <span>最近 {SPIKE_RECORD_LIMIT} 条</span></h4>
       </summary>
       {records.length > 0 && (
-        <div className={styles.alertActions}>
-          <span>已选 {count} 条</span>
-          <button type="button" disabled={!canDelete || deleting || !count} onClick={() => void deleteSelected()}>
-            {deleting ? "正在删除…" : "删除选中记录"}
-          </button>
+        <div className={styles.tradeToolbar}>
+          <div className={styles.tradeFilters}>
+            <input type="search" aria-label="搜索告警交易对" placeholder="搜索交易对" value={symbol} disabled={deleting}
+              onChange={(event) => { setSymbol(event.target.value); selectAll(false); }} />
+            <input type="date" aria-label="告警日期（北京时间）" title="告警日期（北京时间）" value={date} disabled={deleting}
+              onChange={(event) => { setDate(event.target.value); selectAll(false); }} />
+            <select aria-label="筛选告警级别" value={level} disabled={deleting}
+              onChange={(event) => { setLevel(event.target.value); selectAll(false); }}>
+              <option value="">全部级别</option>
+              {levels.map((value) => <option key={value} value={value}>{value} 级</option>)}
+            </select>
+            <select aria-label="筛选关联交易" value={scope} disabled={deleting}
+              onChange={(event) => { setScope(event.target.value); selectAll(false); }}>
+              <option value="">全部告警</option><option value="active">仅看进行中</option>
+              <option value="linked">有关联交易</option><option value="first">有首单记录</option>
+            </select>
+            <button type="button" disabled={deleting || !(symbol || date || level || scope)}
+              onClick={() => { setSymbol(""); setDate(""); setLevel(""); setScope(""); selectAll(false); }}>清空筛选</button>
+            <span role="status">匹配 {filtered.length} / {highest.length} 轮 · 每轮只显示最高级别</span>
+          </div>
+          <div className={styles.alertActions}>
+            <span>已选 {count} 条</span>
+            <button type="button" disabled={!canDelete || deleting || !count} onClick={() => void deleteSelected()}>
+              {deleting ? "正在删除…" : "删除选中记录"}
+            </button>
+          </div>
         </div>
       )}
       {error && <p role="alert">{error}</p>}
@@ -302,7 +374,7 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
           <thead><tr>
             <th scope="col">
               <label className={styles.alertSelectAll}>
-                <input type="checkbox" checked={allSelected} disabled={deleting || records.length === 0}
+                <input type="checkbox" checked={allSelected} disabled={deleting || filtered.length === 0}
                   aria-label="全选当前显示的告警记录"
                   ref={(input) => { if (input) input.indeterminate = partlySelected; }}
                   onChange={(event) => selectAll(event.currentTarget.checked)} />
@@ -316,10 +388,11 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
             <th scope="col">核验结果</th><th scope="col">评分</th>
           </tr></thead>
           <tbody>
-            {records.length === 0 && (
-              <tr><td colSpan={10} className={styles.emptyTableCell}><span role="status">暂无告警记录。</span></td></tr>
+            {filtered.length === 0 && (
+              <tr><td colSpan={10} className={styles.emptyTableCell}><span role="status">{records.length ? "没有符合筛选条件的告警记录。" : "暂无告警记录。"}</span></td></tr>
             )}
-            {records.map((row) => {
+            {filtered.map((row) => {
+              const trade = linked.get(row);
               const key = spikeKey(row);
               const triggerTime = formatTime.format(row.time);
               const open = opens.get(dayKey(row));
@@ -331,8 +404,17 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
                     aria-label={`选择 ${row.symbol} ${triggerTime} ${row.threshold > 0 ? "上涨" : "下跌"}告警`}
                     onChange={(event) => select(key, event.target.checked)} />
                 </td>
-                <th scope="row">{row.symbol}</th>
-                <td>{row.level} 级</td>
+                <th scope="row">{row.symbol}
+                  {trade && onViewTrade && <button type="button" className={styles.recordLink} data-active={isTradeActive(trade)}
+                    aria-haspopup="dialog" onClick={() => onViewTrade(trade)}>
+                    {trade.status === "open" ? "持仓中 · " : isTradeActive(trade) ? "进行中 · " : ""}查看下单
+                  </button>}
+                </th>
+                <td>{row.level} 级
+                  <button type="button" className={styles.recordLink} aria-haspopup="dialog" onClick={() => setScoreRow(row)}>
+                    详情{members(row).length > 1 ? "（" + members(row).length + " 条）" : ""}
+                  </button>
+                </td>
                 <td><time dateTime={new Date(row.time).toISOString()}>{triggerTime}</time></td>
                 <td>
                   {formatMarketPriceRange(row.previous, row.price, formatPrice, " / ")}
@@ -352,7 +434,7 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
           </tbody>
         </table>
       </div>
-      {visibleScoreRow && <AlertScoreDialog row={visibleScoreRow} trades={trades} onClose={() => setScoreRow(undefined)} />}
+      {visibleRound && <AlertScoreDialog rows={visibleRound} trades={trades} onClose={() => setScoreRow(undefined)} />}
     </details>
   );
 }

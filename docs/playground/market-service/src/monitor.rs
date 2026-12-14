@@ -57,6 +57,7 @@ struct Monitor {
     owner: String,
     rule: Rule,
     version: i64,
+    held: std::collections::HashSet<String>,
     windows: HashMap<String, PriceWindow>,
     watches: HashMap<String, Watch>,
     contexts: JoinSet<(String, Value)>,
@@ -99,6 +100,7 @@ impl Monitor {
             owner: Uuid::new_v4().to_string(),
             rule: Rule::default(),
             version: 0,
+            held: Default::default(),
             windows: HashMap::new(),
             watches: HashMap::new(),
             contexts: JoinSet::new(),
@@ -177,6 +179,7 @@ impl Monitor {
                         last_quote_at = None;
                         if self.version != version || !rule.enabled { self.watches.clear(); }
                         self.rule = rule;
+                        if rule.enabled { self.restore_rounds(now)?; }
                         self.version = version;
                     }
                     if rule.enabled {
@@ -204,6 +207,7 @@ impl Monitor {
                 frame = frames.recv() => match frame {
                     Some((epoch, _)) if epoch != generation => {},
                     Some((_, Feed::Tickers(tickers))) => {
+                        self.held = self.store.active_symbols()?;
                         for Ticker { symbol, sample } in tickers {
                             if let Some(contract) = contracts.get(&symbol) {
                                 self.observe(contract, sample)?;
@@ -252,6 +256,22 @@ impl Monitor {
         Ok(())
     }
 
+    fn restore_rounds(&mut self, now: i64) -> Result<()> {
+        self.held = self.store.active_symbols()?;
+        for row in self.store.alert_rounds()? {
+            let event = &row["event"];
+            let Some(symbol) = event["symbol"].as_str() else { continue; };
+            let Some(time) = row["confirmedAt"].as_i64() else { continue; };
+            if !self.held.contains(symbol) && now - time >= i64::from(self.rule.observation.minutes) * 60_000 {
+                continue;
+            }
+            if let Some(window) = PriceWindow::restore(event, time, self.rule.observation) {
+                self.windows.insert(symbol.to_owned(), window);
+            }
+        }
+        Ok(())
+    }
+
     fn clear_window(&mut self, keep_series: bool) -> Result<()> {
         self.first_openings.clear();
         if !keep_series { self.first_scores.clear(); }
@@ -262,7 +282,7 @@ impl Monitor {
     fn observe(&mut self, contract: &Contract, sample: Sample) -> Result<()> {
         let window = self.windows.entry(contract.id.clone()).or_default();
         let observing = window.has_confirmed_series();
-        let observation = window.observe(sample, self.rule);
+        let observation = window.observe_position(sample, self.rule, self.held.contains(&contract.id));
         if observing && !window.has_confirmed_series() {
             self.first_openings.remove(&contract.id);
         }
@@ -814,11 +834,15 @@ mod tests {
 
         let old_opening = monitor.first_openings[&contract.id].subscribe();
         monitor.observe(&contract, Sample { time: now + 1, price: 100.0 }).unwrap();
-        assert!(old_opening.has_changed().is_err());
+        assert!(old_opening.has_changed().is_ok());
         monitor.observe(&contract, Sample { time: now + 2, price: 105.0 }).unwrap();
+        assert_eq!(monitor.openings.len(), 1);
+        monitor.windows.clear();
+        monitor.restore_rounds(now + 3).unwrap();
+        assert!(monitor.windows[&contract.id].has_confirmed_series());
         let new_opening = monitor.first_openings[&contract.id].subscribe();
         assert!(new_opening.has_changed().is_ok());
-        assert!(old_opening.has_changed().is_err());
+        assert!(old_opening.has_changed().is_ok());
         monitor.clear_window(true).unwrap();
         assert!(new_opening.has_changed().is_err());
     }

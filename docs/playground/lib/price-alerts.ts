@@ -20,6 +20,7 @@ type PriceAlertSeries = {
   latest: PriceAlertLevel;
   highestBand: number;
   lastAlertTime: number;
+  firstTime: number;
 };
 export type LeveledPriceState = { samples: Sample[]; latest?: Sample; series?: PriceAlertSeries };
 export type AlertRatio = { ratio: number; long: number; short: number; time: number };
@@ -28,6 +29,7 @@ export type AlertMarketContext = {
   binancePositions: AlertRatio | null;
 };
 export type SpikeRecord = {
+  roundId?: string;
   symbol: string;
   time: number;
   price: number;
@@ -155,14 +157,26 @@ function observationUpgrade(series: PriceAlertSeries, sample: LevelSample, rule:
   return { level, previous, originalReference, target, threshold, sample, change, observationMinutes: rule.minutes };
 }
 
+export function restorePriceRound(row: SpikeRecord, rule: AlertObservationRule): LeveledPriceState | undefined {
+  const reference = row.originalReference;
+  const firstTime = Number(row.roundId?.split(":").at(-1));
+  if (!reference || !Number.isSafeInteger(firstTime) || firstTime <= 0 || row.status !== "alerted") return;
+  const sample = { time: row.time, price: row.price };
+  return { samples: [], latest: sample, series: {
+    firstTime, lastAlertTime: row.time,
+    latest: { ...row, sample, originalReference: reference, target: row.price },
+    highestBand: reachedBand(reference, row.price, Math.log1p(rule.upPercent / 100)),
+  } };
+}
+
 export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, threshold: number, seconds: number,
-  observation: AlertObservationRule = DEFAULT_ALERT_OBSERVATION) {
+  observation: AlertObservationRule = DEFAULT_ALERT_OBSERVATION, held = false) {
   if (!isNewSample(sample, state.latest)) return null;
   state.latest = sample;
   const series = state.series;
   if (series) {
     const elapsed = (sample.sampledAt ?? sample.time) - series.lastAlertTime;
-    if (sample.price > series.latest.originalReference && elapsed < observation.minutes * 60_000) {
+    if (held || elapsed < observation.minutes * 60_000) {
       if (elapsed < 0) return null;
       const move = observationUpgrade(series, sample, observation);
       if (!move) return null;
@@ -175,6 +189,10 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
     return null;
   }
 
+  if (held) {
+    state.samples.length = 0;
+    return null;
+  }
   pruneSamples(state.samples, sample.time - seconds * 1000);
   let reference = sample.price;
   for (const prior of state.samples) {
@@ -188,7 +206,7 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
   const logStep = Math.log1p(observation.upPercent / 100);
   state.samples.length = 0;
   state.series = {
-    latest: move,
+    latest: move, firstTime: sample.sampledAt ?? sample.time,
     highestBand: reachedBand(reference, sample.price, logStep),
     lastAlertTime: sample.sampledAt ?? sample.time,
   };

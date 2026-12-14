@@ -32,6 +32,8 @@ export type TradeOrder = {
 export type Trade = {
   id: string;
   strategy: { id: string; name: string };
+  accountTag?: string;
+  positionCheck?: { checkedAt: number; expected: number; actual: number | null };
   roundId?: string;
   lastSpikeLevel?: number;
   spikeTrend?: { nextMinute: number; highestClose: number | null; drawdownPercent: number };
@@ -76,6 +78,7 @@ export type TradingStatus = {
   limits: { maxNotional: number; maxOpenTrades: number; maxLeverage: number };
   balance: TradingBalance | null;
   trades: Trade[];
+  tradeCount?: number | null;
 };
 
 export type TradingLoginMode = Exclude<TradingMode, "off">;
@@ -215,5 +218,62 @@ export function tradeEntryBreakdown(trade: Pick<Trade, "side" | "orders">) {
     }),
     sharedExitAllocated: canAllocate && remaining.length > 1,
     unallocatedExit: unmatched || sharedPending || (shared.filled > 0 && !canAllocate),
+  };
+}
+
+/** Only matched quantities have a verifiable cost basis. Fees on remaining inventory stay with it. */
+export function realizedTrade(trade: Trade, execution = tradeExecution(trade)) {
+  const unconfirmed = trade.orders.some((order) => unconfirmedFill(order, confirmedExecution(order)));
+  if (execution.netPnl !== null && !unconfirmed) {
+    return {
+      pnl: execution.netPnl, fee: execution.entryFee! + execution.exitFee!,
+      settled: !isTradeActive(trade), pending: false,
+    };
+  }
+  const { entries, unallocatedExit } = tradeEntryBreakdown(trade);
+  let pnl: number | null = null;
+  let fee = 0;
+  for (const batch of entries) {
+    if (!batch.entry || !batch.exit || batch.netPnl === null || batch.needsReview) continue;
+    const fraction = batch.fullyClosed ? 1 : batch.exit.filled / batch.entry.filled;
+    pnl = (pnl ?? 0) + batch.netPnl;
+    fee += (batch.entry.quote * fraction + batch.exit.quote) * STANDARD_TAKER_FEE_RATE;
+  }
+  const pending = unconfirmed || unallocatedExit || trade.status === "closed" ||
+    (trade.status === "failed" && (trade.entryPrice != null || execution.entryPrice !== null));
+  return { pnl, fee, settled: false, pending };
+}
+
+export function summarizeTrades(trades: readonly Trade[]) {
+  let closedPnl = 0, partialPnl = 0, fees = 0;
+  let profit = 0, loss = 0;
+  let wins = 0, losses = 0, flat = 0, partial = 0, pending = 0, active = 0;
+  for (const trade of trades) {
+    const result = realizedTrade(trade);
+    if (isTradeActive(trade)) active++;
+    if (result.pending) pending++;
+    if (result.pnl === null) continue;
+    fees += result.fee;
+    if (result.pnl > 0) profit += result.pnl;
+    else loss += result.pnl;
+    if (result.settled) {
+      closedPnl += result.pnl;
+      const rounded = Math.round(result.pnl * 1e8);
+      if (rounded > 0) wins++;
+      else if (rounded < 0) losses++;
+      else flat++;
+    } else {
+      partial++;
+      partialPnl += result.pnl;
+    }
+  }
+  const closed = wins + losses + flat;
+  return {
+    total: trades.length, active, pending, closed, partial, wins, losses, flat,
+    winRate: closed ? wins / closed : null,
+    closedPnl: closed ? closedPnl : null, partialPnl: partial ? partialPnl : null,
+    profit: closed + partial ? profit : null, loss: closed + partial ? loss : null,
+    pnl: closed + partial ? closedPnl + partialPnl : null,
+    fees: closed + partial ? fees : null,
   };
 }

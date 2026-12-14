@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/basePath";
 import type { BackgroundMonitorStatus, BackgroundRule } from "@/lib/background-monitor-types";
-import { readMarketResponse } from "@/lib/market-response";
+import { marketRequestError, readMarketResponse } from "@/lib/market-response";
 import type { SpikeIdentity } from "@/lib/price-alerts";
 
 const endpoint = apiUrl("/api/markets/background-monitor");
@@ -42,7 +42,7 @@ export function useBackgroundMonitor() {
         }
       } catch (error) {
         if (!request.signal.aborted && !updating.current) {
-          setReadError(error instanceof Error ? error.message : "无法读取异动上涨监控策略状态。");
+          setReadError(marketRequestError(error, "读取异动监控状态"));
         }
       }
       if (!request.signal.aborted) timer = setTimeout(poll, 4000);
@@ -65,6 +65,8 @@ export function useBackgroundMonitor() {
       });
       setData(await readMarketResponse<BackgroundMonitorStatus>(response, message));
       setReadError("");
+    } catch (error) {
+      throw new Error(marketRequestError(error, method === "PUT" ? "保存监控设置" : "删除告警记录"));
     } finally {
       updating.current = false;
       setMutation(null);

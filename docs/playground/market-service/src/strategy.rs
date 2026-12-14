@@ -286,7 +286,29 @@ pub struct PriceWindow {
 }
 
 impl PriceWindow {
+    pub fn restore(event: &Value, confirmed_at: i64, rule: ObservationRule) -> Option<Self> {
+        let first_trigger_time = event["roundId"].as_str()?.rsplit(':').next()?.parse().ok()?;
+        let original_reference = event["originalReference"].as_f64()?;
+        let sample = Sample { time: event["time"].as_i64()?, price: event["price"].as_f64()? };
+        if original_reference <= 0.0 || sample.price <= 0.0 { return None; }
+        let latest = Move {
+            first_trigger_time, original_reference, sample,
+            level: event["level"].as_u64()?.try_into().ok()?,
+            previous: event["previous"].as_f64()?, target: sample.price,
+            threshold: event["threshold"].as_f64()?, change: event["change"].as_f64()?,
+            observation_minutes: event["observationMinutes"].as_u64().map(|value| value as u32),
+        };
+        let mut window = Self { latest: Some(sample), ..Self::default() };
+        window.finish_first(latest, rule, Some(confirmed_at));
+        Some(window)
+    }
+
+    #[cfg(test)]
     pub fn observe(&mut self, sample: Sample, rule: Rule) -> Option<Move> {
+        self.observe_position(sample, rule, false)
+    }
+
+    pub fn observe_position(&mut self, sample: Sample, rule: Rule, held: bool) -> Option<Move> {
         if !sample.price.is_finite()
             || sample.price <= 0.0
             || sample.time <= self.latest().map_or(0, |last| last.time)
@@ -296,9 +318,7 @@ impl PriceWindow {
         self.latest = Some(sample);
         if let Some(series) = &mut self.series {
             let elapsed = sample.time - series.last_alert_time;
-            if sample.price > series.latest.original_reference
-                && elapsed < i64::from(rule.observation.minutes) * 60_000
-            {
+            if held || elapsed < i64::from(rule.observation.minutes) * 60_000 {
                 return series.upgrade(sample, rule.observation);
             }
             self.series = None;
@@ -306,6 +326,11 @@ impl PriceWindow {
             return None;
         }
 
+        if held {
+            // No recoverable reference for this position. Never generate a fresh entry.
+            self.samples.clear();
+            return None;
+        }
         let cutoff = sample.time - i64::from(rule.seconds) * 1_000;
         while self
             .samples
@@ -472,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn compounded_observation_bands_ignore_declines_and_restart_after_return() {
+    fn compounded_bands_survive_retracements_and_open_positions() {
         let rule = Rule {
             up: 3.0,
             observation: ObservationRule { minutes: 8, up_percent: 4.0 },
@@ -497,10 +522,15 @@ mod tests {
         assert!(window.observe(sample(97_000, 101.0), rule).is_none());
         assert!(window.observe(sample(98_000, 108.16), rule).is_none());
         assert!(window.observe(sample(99_000, 100.0), rule).is_none());
-        assert!(window.series.is_none());
-        assert!(window.observe(sample(100_000, 97.0), rule).is_none());
-        assert!(window.observe(sample(101_000, 90.0), rule).is_none());
-        let Some(next) = window.observe(sample(102_000, 92.7), rule) else {
+        assert!(window.series.is_some());
+        assert!(window.observe(sample(100_000, 90.0), rule).is_none());
+        assert!(window.observe(sample(101_000, 98.0), rule).is_none());
+        assert!(window.observe_position(sample(600_000, 100.0), rule, true).is_none());
+        let upgrade = window.observe_position(sample(601_000, 112.49), rule, true).unwrap();
+        assert_eq!((upgrade.level, upgrade.first_trigger_time), (4, 2_000));
+        assert!(window.observe(sample(602_000, 90.0), rule).is_none());
+        assert!(window.observe(sample(1_081_000, 90.0), rule).is_none());
+        let Some(next) = window.observe(sample(1_082_000, 92.7), rule) else {
             panic!("expected a new upward alert from the recent low");
         };
         assert_eq!((next.level, next.threshold, next.original_reference), (1, 3.0, 90.0));

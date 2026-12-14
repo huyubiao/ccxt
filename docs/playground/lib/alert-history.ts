@@ -1,4 +1,5 @@
 import type { BackgroundAlert, BackgroundRecord, ContinuationResult } from "./background-monitor-types";
+import type { Trade } from "./trading-types";
 import { spikeKey, type SpikeRecord } from "./price-alerts";
 
 export const SPIKE_RECORD_LIMIT = 1_000;
@@ -21,6 +22,21 @@ export type AlertHistoryRow = SpikeRecord & Pick<BackgroundAlert, "openingOrder"
   protectionError?: string;
 };
 
+// The same symbol can have multiple independent rounds on the same day.
+export function relatedTrade(row: AlertHistoryRow, trades: readonly Trade[]) {
+  const id = row.openingOrder?.tradeId ?? row.continuation?.tradeId;
+  if (!id && !row.roundId) return;
+  return trades.find((trade) => trade.strategy.id === "market-spike" && trade.symbol === row.symbol &&
+    (id ? trade.id === id : trade.roundId === row.roundId));
+}
+
+const beijingDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" });
+
+export function matchesRecord(symbol: string, time: number, query: string, date: string) {
+  const search = query.toUpperCase().replace(/[\s/\-_]/g, "");
+  return symbol.toUpperCase().includes(search) && (!date || beijingDay.format(time) === date);
+}
+
 export function mergeAlertHistory(
   browser: readonly SpikeRecord[], server: readonly SpikeRecord[] = [], confirmed: readonly BackgroundRecord[] = [],
 ): AlertHistoryRow[] {
@@ -35,7 +51,7 @@ export function mergeAlertHistory(
       ? { ...row,
         originalReference: row.originalReference ?? confirmedRow.originalReference,
         observationMinutes: row.observationMinutes ?? confirmedRow.observationMinutes,
-        roundId: confirmedRow.roundId, continuation: confirmedRow.continuation, openingOrder: confirmedRow.openingOrder,
+        roundId: confirmedRow.roundId ?? row.roundId, continuation: confirmedRow.continuation, openingOrder: confirmedRow.openingOrder,
         protectionError: confirmedRow.protectionError }
       : row);
   }

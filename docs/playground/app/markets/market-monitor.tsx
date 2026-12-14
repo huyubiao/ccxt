@@ -1,28 +1,29 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { mergeAlertHistory, readSpikeRecords, retainSpikeRecords, saveSpikeRecords } from "@/lib/alert-history";
+import { relatedTrade, type AlertHistoryRow, mergeAlertHistory, readSpikeRecords, retainSpikeRecords, saveSpikeRecords } from "@/lib/alert-history";
 import { getContractCoins, type MarketInstrument } from "@/lib/market-lookup";
 import {
   DEFAULT_ALERT_OBSERVATION, DEFAULT_ALERT_PERCENT, DEFAULT_ALERT_SECONDS, MAX_ALERT_PERCENT, MAX_ALERT_SECONDS,
   MIN_ALERT_PERCENT, MIN_ALERT_SECONDS,
   clampAlertThreshold, getSpikeSymbols, parseAlertObservation, parseAlertSeconds,
-  recordPriceLevel, restoreAlertSeconds, restoreAlertThreshold, spikeKey,
+  recordPriceLevel, restorePriceRound, restoreAlertSeconds, restoreAlertThreshold, spikeKey,
   type AlertObservationRule,
   type LeveledPriceState, type PriceAlertLevel, type SpikeIdentity, type SpikeRecord,
 } from "@/lib/price-alerts";
 import { useBackgroundMonitor } from "./use-background-monitor";
 import { defaultContinuationRule, MIN_INITIAL_NOTIONAL, type BackgroundRule } from "@/lib/background-monitor-types";
-import { tradingModeLabels } from "@/lib/trading-types";
-import AlertRecords from "./alert-records";
+import { isTradeActive, tradeExecution, tradingModeLabels, type Trade } from "@/lib/trading-types";
+import AlertRecords, { AlertScoreDetails } from "./alert-records";
 import { useStrategyNotifications } from "./use-strategy-notifications";
 import DingTalkSettings from "./dingtalk-settings";
 import BinanceSettings from "./binance-settings";
-import TradeRecords from "./trade-records";
+import TradeRecords, { TradeDetails } from "./trade-records";
 import StrategyRuntimeStatus from "./strategy-runtime-status";
 import { useMarketServiceHealth } from "./use-market-service-health";
 import { useRememberedDetails } from "./use-remembered-details";
 import { useTrading } from "./use-trading";
+import RecordDialog from "./record-dialog";
 import styles from "./markets.module.css";
 
 const STREAM = "wss://fstream.binance.com/market/ws/!miniTicker@arr";
@@ -47,6 +48,26 @@ function observationInputs(rule: AlertObservationRule) {
   return { minutes: String(rule.minutes), upPercent: String(rule.upPercent) };
 }
 
+const recordTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium" });
+
+function RelatedRecords({ show, trade, history, onClose }: {
+  show: "alerts" | "trade"; trade?: Trade; history: readonly AlertHistoryRow[]; onClose: () => void;
+}) {
+  const rows = trade ? history.filter((row) => relatedTrade(row, [trade])).reverse() : [];
+  return <RecordDialog onClose={onClose} title={<>{trade?.symbol} · {show === "alerts" ? "关联告警" : "下单详情"}</>}
+    subtitle={trade && <>{tradingModeLabels[trade.mode]} · 开仓记录 {recordTime.format(trade.openedAt)}</>}>
+    <div className={styles.alertScoreBody}>
+      {!trade ? <p>这笔交易已不在当前下单记录中。</p> : show === "trade"
+        ? <TradeDetails trade={trade} execution={tradeExecution(trade)} alerts={rows} />
+        : rows.length === 0 ? <p>当前记录中没有本轮告警。</p> : rows.map((row, index) =>
+          <details key={spikeKey(row)} className={styles.relatedAlert} open={index === 0}>
+            <summary>{recordTime.format(row.time)} · {row.level} 级 · 参考价 {row.previous} → 触发价 {row.price} USDT</summary>
+            <AlertScoreDetails row={row} trades={[trade]} />
+          </details>)}
+    </div>
+  </RecordDialog>;
+}
+
 export default function MarketMonitor({ contracts, coinCount, directoryError }: {
   contracts: readonly MarketInstrument[] | undefined;
   coinCount: number | null;
@@ -69,6 +90,11 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const [recordsReady, setRecordsReady] = useState(false);
   const background = useBackgroundMonitor();
   const trading = useTrading();
+  const held = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    held.current = new Set(trading.data?.trades.filter(isTradeActive).map(({ symbol }) => symbol));
+  }, [trading.data]);
+  const [lookup, setLookup] = useState<{ id: string; show: "alerts" | "trade" }>();
   const health = useMarketServiceHealth();
   const server = background.mode === "local";
   const canEdit = background.mode !== "loading" && !background.saving && !background.deleting;
@@ -105,6 +131,8 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
   const serverSpikes = background.data?.spikes;
   const serverRecords = background.data?.records;
   const history = useMemo(() => mergeAlertHistory(spikes, serverSpikes, serverRecords), [spikes, serverSpikes, serverRecords]);
+
+  const linkedTrade = lookup && trading.data?.trades.find((trade) => trade.id === lookup.id);
 
   const storedUp = serverRule?.up;
   const storedSeconds = serverRule?.seconds;
@@ -180,6 +208,11 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
     const samples = new Map<string, LeveledPriceState>();
     const latestPrices = new Map<string, { price: number; eventTime: number }>();
     let sampledRule = activeRule.current;
+    for (const row of readSpikeRecords()) {
+      if (samples.has(row.symbol) || (!held.current.has(row.symbol) && Date.now() - row.time >= sampledRule.observation.minutes * 60_000)) continue;
+      const restored = restorePriceRound(row, sampledRule.observation);
+      if (restored) samples.set(row.symbol, restored);
+    }
     let samplingTimer: ReturnType<typeof setTimeout>;
     let reconnectTimer: ReturnType<typeof setTimeout>;
     let socket: WebSocket | undefined;
@@ -199,7 +232,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       if (sampledRule.seconds !== rule.seconds || sampledRule.up !== rule.up ||
           sampledRule.observation.minutes !== rule.observation.minutes ||
           sampledRule.observation.upPercent !== rule.observation.upPercent) {
-        resetPriceMonitoring();
+        resetPriceMonitoring(true);
       }
       sampledRule = rule;
       return rule;
@@ -229,11 +262,11 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
       const { seconds } = rule;
       const batch: SpikeRecord[] = [];
       for (const [symbol, { price }] of latestPrices) {
-        const state = samples.get(symbol) ?? { samples: [] };
+        const state: LeveledPriceState = samples.get(symbol) ?? { samples: [] };
         samples.set(symbol, state);
-        const result = recordPriceLevel(state, { time, price, sampledAt }, rule.up, seconds, rule.observation);
+        const result = recordPriceLevel(state, { time, price, sampledAt }, rule.up, seconds, rule.observation, held.current.has(symbol));
         if (!result) continue;
-        batch.push({ ...levelRecord(symbol, result, seconds), status: "alerted" });
+        batch.push({ ...levelRecord(symbol, result, seconds), roundId: symbol + ":1:" + state.series!.firstTime, status: "alerted" });
       }
       if (!batch.length) return;
       addSpikeRecords(batch);
@@ -467,7 +500,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           {invalid === "up" && <p role="alert">请输入有效的上涨幅度。</p>}
           <div className={styles.monitorHelp}>
             <p><strong>首次触发窗口</strong> <span id="alert-window-help">填 30 就按最近 30 秒内的最低价计算涨幅。</span></p>
-            <p><strong>升级观察</strong> <span id="alert-observation-help">从首次告警确认时开始计时，涨幅达到下一级时升级并重新计时。到期或价格回落到原始参考价及以下时结束本轮。</span></p>
+            <p><strong>升级观察</strong> <span id="alert-observation-help">从首次告警确认时开始计时，涨幅达到下一级时升级并重新计时。观察期内或该币仍有进行中的交易时只允许升级，价格回落不会重开一轮。观察期结束且无持仓后才可重新首报。</span></p>
             <p><strong>上涨幅度</strong> <span id="alert-up-help">填 5，价格较窗口内最低价上涨 5% 时立即确认告警，新开仓的趋势止损回撤也为 5%。</span></p>
           </div>
           {coinCount !== null && <p>可交易币种共 {coinCount} 个</p>}
@@ -514,10 +547,10 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <p><strong>异动前横盘</strong> 振幅不超过首报设定上涨幅度（当前 {displayedUp}%）时得 100 分。超出部分每达到上涨幅度的 5% 扣 1 分，扣分向上取整，最低得 0 分。</p>
             <p id="spike-order-budget-help">首报按首投金额提交 IOC 限价买单，限价为触发价的 101%。首单成交且评分至少 60 分时，1–4 级可补仓一次，受本轮最高投入金额约束。补仓 IOC 限价为当时标记价的 101%。</p>
             <p>告警后检查 K 线。较北京时间当日开盘下跌至少 11%，或最近 16 根分钟线（含当前分钟）从开盘到收盘下跌至少 7%，该币暂停自动开仓和补仓 1 小时。若数据不全且未命中任一条件，跳过本次首单。</p>
-            <p>每笔成交先设止损，可拆分时按该笔成交量的 30% 挂止盈。首单止损设在原始参考价，之后每 30 秒按成交走势判断是否上移。</p>
+            <p>可拆分时，每批成交约 20% 挂止盈，成交前与另 40% 一起受阶梯止损保护。其余约 40% 由趋势止损保护。阶梯止损每 30 秒检查成交走势，趋势止损跟随 1 分钟收盘标记价，两者都无需等告警升级。</p>
           </div>
         </section>
-        <AlertRecords records={history} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />
+        <AlertRecords records={history} onViewTrade={(trade) => setLookup({ id: trade.id, show: "trade" })} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />
       </div>
     </details>
   );
@@ -535,9 +568,11 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
         </div>
       </details>
       {strategy}
-      <TradeRecords trades={trading.data?.trades ?? []} alerts={history} activeMode={trading.data?.enabled ? trading.data.mode : "off"}
+      <TradeRecords historyNotice={trading.historyNotice || trading.error} onViewAlerts={(trade) => setLookup({ id: trade.id, show: "alerts" })}
+        trades={trading.data?.trades ?? []} alerts={history} activeMode={trading.data?.enabled ? trading.data.mode : "off"}
         accountRevision={trading.data?.accountRevision} canDelete={trading.mode === "local"}
         onDelete={trading.deleteTrades} onClose={trading.closeTrade} onManage={trading.manageTrade} />
+      {lookup && <RelatedRecords show={lookup.show} trade={linkedTrade} history={history} onClose={() => setLookup(undefined)} />}
     </section>
   );
 }
