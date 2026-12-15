@@ -657,6 +657,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn second_window_does_not_raise_the_stop_on_a_pullback_below_the_new_threshold() {
+        use crate::strategy::{PriceWindow, Rule, Sample};
+        let mut window = PriceWindow::default();
+        let rule = Rule::default();
+        window.observe(Sample { time: 1_000, price: 100.0 }, rule);
+        let first = window.observe(Sample { time: 2_000, price: 105.0 }, rule).unwrap();
+        let mut trailing = SpikeTrailing::new(first, rule.observation);
+        trailing.level = 2;
+        let trigger = trailing.trigger().unwrap();
+        assert!((trigger - 108.15).abs() < 1e-10);
+        assert_eq!(WindowPrices { low: 106.5, last: 107.0 }.stop_candidate(trigger), None);
+        assert_eq!(WindowPrices { low: 105.8, last: 107.0 }.stop_candidate(trigger), None);
+        assert_eq!(WindowPrices { low: 105.8, last: 108.15 }.stop_candidate(trigger), Some(105.8));
+        let candidate = WindowPrices { low: 108.2, last: 109.0 }.stop_candidate(trigger).unwrap();
+        assert_eq!(raised_stop(105.0, candidate, 108.0), 105.0);
+        assert_eq!(raised_stop(105.0, candidate, 109.0), trigger);
+    }
+
+    #[test]
     fn a_stop_candidate_distinguishes_holding_above_recovery_and_failure() {
         for (low, last, threshold, expected) in [
             (105.1, 105.3, 105.0, Some(105.0)),

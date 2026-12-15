@@ -19,7 +19,7 @@ test("alert daily changes use the Beijing calendar day of the trigger", () => {
   assert.equal(alertDayStart(midnight + 12 * 3_600_000), midnight);
 });
 
-test("price alone starts the round and upgrades use its original reference", () => {
+test("upgrades compound from the first theoretical target even when the first quote overshoots", () => {
   const state = { samples: [] };
   const tick = (time, price) => recordPriceLevel(state, { time, price }, 5, 30);
   assert.equal(tick(1000, 100), null);
@@ -27,15 +27,33 @@ test("price alone starts the round and upgrades use its original reference", () 
   assert.equal(first.level, 1);
   assert.equal(first.target, 105);
   assert.equal(state.series.latest, first);
-  assert.equal(tick(40000, 109.2726), null);
-  const second = tick(95000, 109.2727);
+  assert.equal(tick(40000, 108.1499), null);
+  const second = tick(95000, 108.15);
   assert.equal(second.level, 2);
-  assert.ok(Math.abs(second.previous - 106.09) < 1e-10);
-  assert.ok(Math.abs(second.target - 109.2727) < 1e-10);
+  assert.ok(Math.abs(second.previous - 105) < 1e-10);
+  assert.ok(Math.abs(second.target - 108.15) < 1e-10);
   assert.equal(second.threshold, 3);
   assert.equal(second.originalReference, 100);
-  assert.equal(tick(150000, 112.5508), null);
-  assert.equal(tick(151000, 112.550881).level, 3);
+  assert.equal(tick(150000, 111.3944), null);
+  assert.equal(tick(151000, 111.3945).level, 3);
+});
+
+test("a direct jump and a staged rise reach the same levels and fifth-level cutoff", () => {
+  for (const prices of [[100], [100, 105, 107, 110]]) {
+    const state = { samples: [] };
+    let time = 0;
+    const tick = (price) => recordPriceLevel(state, { time: ++time, price }, 5, 30);
+    prices.forEach(tick);
+    const fourth = tick(116);
+    assert.equal(fourth.level, 4);
+    assert.ok(Math.abs(fourth.target - 114.736335) < 1e-10);
+    if (prices.length === 1) assert.equal(fourth.change, 16);
+    assert.equal(tick(108), null);
+    assert.equal(tick(118.1784), null);
+    const fifth = tick(118.17842505);
+    assert.equal(fifth.level, 5);
+    assert.equal(fifth.previous, fourth.target);
+  }
 });
 
 test("fast rises can skip levels, including the first alert", () => {
@@ -79,7 +97,7 @@ test("price retracements and active trades do not restart a confirmed round", ()
   const first = tick(2000, 103);
   assert.equal(first.level, 1);
   assert.equal(tick(3000, 103.9), null);
-  for (const [time, price, level] of [[4000, 104, 2], [96000, 108.16, 3]]) {
+  for (const [time, price, level] of [[4000, 107.12, 2], [96000, 111.4048, 3]]) {
     const upgrade = tick(time, price);
     assert.equal(upgrade.level, level);
     assert.equal(upgrade.threshold, 4);
@@ -87,14 +105,15 @@ test("price retracements and active trades do not restart a confirmed round", ()
     assert.equal(upgrade.observationMinutes, 8);
   }
   assert.equal(tick(97000, 101), null);
-  assert.equal(tick(98000, 108.16), null);
+  assert.equal(tick(98000, 111.4048), null);
   assert.equal(tick(99000, 100), null);
   assert.equal(state.series.firstTime, 2000);
   assert.equal(tick(100000, 90), null);
   assert.equal(tick(101000, 97), null);
-  const restored = restorePriceRound({ ...state.series.latest, time: 96000, price: 108.16,
+  const restored = restorePriceRound({ ...state.series.latest, time: 96000, price: 112,
     status: "alerted", roundId: "TEST:1:2000" }, observation);
-  assert.equal(recordPriceLevel(restored, { time: 600000, price: 112.49 }, 3, 30, observation, true).level, 4);
+  assert.equal(recordPriceLevel(restored, { time: 600000, price: 115.86 }, 3, 30, observation, true), null);
+  assert.equal(recordPriceLevel(restored, { time: 601000, price: 115.860992 }, 3, 30, observation, true).level, 4);
   assert.equal(restored.series.firstTime, 2000);
   assert.equal(tick(576000, 90), null);
   const next = tick(577000, 92.7);

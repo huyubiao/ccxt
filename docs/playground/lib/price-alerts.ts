@@ -18,7 +18,7 @@ export type PriceAlertLevel = {
 };
 type PriceAlertSeries = {
   latest: PriceAlertLevel;
-  highestBand: number;
+  firstTarget: number;
   lastAlertTime: number;
   firstTime: number;
 };
@@ -116,22 +116,12 @@ function pruneSamples(samples: Sample[], cutoff: number) {
   while (samples[0] && samples[0].time < cutoff) samples.shift();
 }
 
-function firstMove(originalReference: number, sample: LevelSample, threshold: number): PriceAlertLevel | null {
-  const factor = 1 + threshold / 100;
-  let level = 0;
-  let target = originalReference;
-  let previous = originalReference;
-  for (;;) {
-    const next = target * factor;
-    if (!Number.isFinite(next) || next <= 0 || next === target) break;
-    const atTarget = Math.abs(sample.price - next) <= Number.EPSILON * Math.max(sample.price, next) * 4;
-    if (!atTarget && sample.price < next) break;
-    previous = target;
-    target = next;
-    level++;
-  }
-  return level === 0 ? null
-    : { level, previous, originalReference, target, threshold, sample, change: (sample.price - previous) / previous * 100 };
+function levelTarget(firstTarget: number, level: number, logStep: number) {
+  return firstTarget * Math.exp(logStep * (level - 1));
+}
+
+function reachedLevel(firstTarget: number, price: number, logStep: number) {
+  return Math.min(MAX_U32, 1 + reachedBand(firstTarget, price, logStep));
 }
 
 function reachedBand(reference: number, price: number, logStep: number) {
@@ -146,14 +136,12 @@ function observationUpgrade(series: PriceAlertSeries, sample: LevelSample, rule:
   const { originalReference } = series.latest;
   const threshold = rule.upPercent;
   const logStep = Math.log1p(threshold / 100);
-  const band = reachedBand(originalReference, sample.price, logStep);
-  if (band <= series.highestBand) return null;
-  const level = Math.min(MAX_U32, series.latest.level + band - series.highestBand);
-  const previous = originalReference * Math.exp(logStep * (band - 1));
-  const target = originalReference * Math.exp(logStep * band);
+  const level = reachedLevel(series.firstTarget, sample.price, logStep);
+  if (level <= series.latest.level) return null;
+  const previous = levelTarget(series.firstTarget, level - 1, logStep);
+  const target = levelTarget(series.firstTarget, level, logStep);
   const change = (sample.price - previous) / previous * 100;
-  if (level === series.latest.level || !Number.isFinite(change) || !Number.isFinite(target) || target <= 0) return null;
-  series.highestBand = band;
+  if (!Number.isFinite(change) || !Number.isFinite(target) || target <= 0) return null;
   return { level, previous, originalReference, target, threshold, sample, change, observationMinutes: rule.minutes };
 }
 
@@ -162,10 +150,15 @@ export function restorePriceRound(row: SpikeRecord, rule: AlertObservationRule):
   const firstTime = Number(row.roundId?.split(":").at(-1));
   if (!reference || !Number.isSafeInteger(firstTime) || firstTime <= 0 || row.status !== "alerted") return;
   const sample = { time: row.time, price: row.price };
+  // An upgrade stores the previous theoretical target and the observation step.
+  const firstTarget = row.observationMinutes !== undefined && row.level >= 2
+    ? row.previous / Math.exp(Math.log1p(row.threshold / 100) * (row.level - 2))
+    : reference * (1 + row.threshold / 100);
+  if (!Number.isFinite(firstTarget) || firstTarget <= 0 || row.level < 1) return;
   return { samples: [], latest: sample, series: {
     firstTime, lastAlertTime: row.time,
-    latest: { ...row, sample, originalReference: reference, target: row.price },
-    highestBand: reachedBand(reference, row.price, Math.log1p(rule.upPercent / 100)),
+    latest: { ...row, sample, originalReference: reference, target: levelTarget(firstTarget, row.level, Math.log1p(rule.upPercent / 100)) },
+    firstTarget,
   } };
 }
 
@@ -198,16 +191,21 @@ export function recordPriceLevel(state: LeveledPriceState, sample: LevelSample, 
   for (const prior of state.samples) {
     reference = Math.min(reference, prior.price);
   }
-  const move = firstMove(reference, sample, threshold);
-  if (!move) {
+  const firstTarget = reference * (1 + threshold / 100);
+  if (!Number.isFinite(firstTarget) || firstTarget <= reference || firstTarget - sample.price > Number.EPSILON * firstTarget * 4) {
     state.samples.push(sample);
     return null;
   }
   const logStep = Math.log1p(observation.upPercent / 100);
+  const level = reachedLevel(firstTarget, sample.price, logStep);
+  const target = levelTarget(firstTarget, level, logStep);
+  const change = (sample.price - reference) / reference * 100;
+  if (!Number.isFinite(target) || !Number.isFinite(change)) return null;
+  const move: PriceAlertLevel = { level, previous: reference, originalReference: reference, target, threshold, sample, change };
   state.samples.length = 0;
   state.series = {
     latest: move, firstTime: sample.sampledAt ?? sample.time,
-    highestBand: reachedBand(reference, sample.price, logStep),
+    firstTarget,
     lastAlertTime: sample.sampledAt ?? sample.time,
   };
   return move;

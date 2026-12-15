@@ -445,16 +445,15 @@ The local monitor uses the exchange's event timestamps. In browser mode, the
 monitor samples the latest received price once per second.
 The first price trigger fixes the original reference price for that symbol.
 The observation period starts when the first alert is confirmed and defaults
-to 15 minutes. Levels compound from the original reference using the
-observation period's upward step, which defaults to 3%. With a
-reference of 100, an initial threshold of 5%, and an observation step of 3%, the
-upward levels are 105, 106.09, and 109.2727. Bands already crossed at the first
-trigger count as reached. A sample can cross multiple new bands and reports the
-highest one. Each upgrade restarts the full observation period from the price
-triggering it. For a 15-minute period, a first alert confirmed at 10:00 and an upgrade
+to 15 minutes. Level 1 uses the original reference times (1 + initial rise).
+Each subsequent level compounds from the previous theoretical price at the
+observation step (default 3%). With a reference of 100 and an initial rise of
+5%, the first three levels are 105, 108.15 and 111.3945. Even the first quote
+can cross several levels. Only the highest reached level is reported, and
+overshoots never reset the base. Each upgrade restarts the observation period. For a 15-minute period, a first alert confirmed at 10:00 and an upgrade
 at 10:10 move the deadline to 10:25.
-A series ends when price reaches or drops below the original reference or the
-observation period expires. The current sample starts a new short window.
+A retracement does not restart a series. A new short window starts only after
+the observation period expires and the symbol has no active trade.
 
 The local monitor confirms alerts as soon as price crosses the configured threshold.
 The first alert reports the level of its initial price trigger. The monitor continues
@@ -514,7 +513,7 @@ of history on disk.
 
 每批首单或补仓按实际成交量分仓。20% 在 **该笔成交均价 ×（1 + 观察期上涨幅度）** 挂限价止盈，成交前由阶梯止损保护。40% 继续使用阶梯止损。其余约 40% 由独立的趋势止损保护。按合约数量步长向下取整固定止盈和趋势仓的数量，取整余量分给阶梯止损。拆分达不到币安最低数量或金额时，相关数量并入阶梯止损。初始止损使用原始参考价，补仓的阶梯止损沿用已有的更高价格。初始保护无法确认时，后台尝试市价平仓。对回执不明确的 IOC，后台按订单标识核对实际成交。
 
-阶梯止损从 1 级告警门槛开始。自首报起，每 30 秒对刚结束的窗口读取币安合约成交。如果最低价高于当前门槛，候选止损为门槛价。如果最低价曾跌破门槛且最后一笔回到门槛或更高，候选止损为窗口最低价。新止损确认覆盖各批需要阶梯保护的剩余数量后才推进到下一级。没有成交、行情获取失败或候选价无法上移时，沿用已有止损。
+新仓的阶梯止损沿用告警的理论门槛，即使首报跨级也从 1 级逐档确认。已有持仓保留原门槛和上移进度。自首报起，每 30 秒对刚结束的窗口读取币安合约成交。如果最低价高于当前门槛，候选止损为门槛价。如果最低价曾跌破门槛且最后一笔回到门槛或更高，候选止损为窗口最低价。新止损确认覆盖各批需要阶梯保护的剩余数量后才推进到下一级。没有成交、行情获取失败或候选价无法上移时，沿用已有止损。
 
 趋势止损按本轮开仓以来已收盘的 1 分钟标记价最高收盘价计算。候选价为 **最高收盘标记价 ×（1 − 上涨幅度）**，使用首报所用的「上涨幅度」设置。候选价超过当前止损且低于最新标记价时上移。止损单以币安标记价实时触发，趋势仓没有独立持有时限。最高收盘价与处理进度保存在订单记录中，行情缺失时沿用已有保护，恢复后补查分钟线。已有交易继续使用原有分配。
 

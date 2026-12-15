@@ -511,7 +511,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           </p>
           {directoryError && <p role="status">合约列表同步失败，正在重试。</p>}
           <div className={styles.monitorHelp}>
-            <p><strong>告警升级：</strong> 例如原始参考价为 100，首次涨到 105，确认 1 级告警。观察期涨幅为 3% 时，之后达到 106.09、109.2727 时依次升级告警。告警升级后，观察期时间重新计算。</p>
+            <p><strong>告警升级</strong> 例如原始参考价为 100，上涨幅度为 5%，观察期上涨幅度为 3%。1 级门槛为 105，之后每级按上一级理论价再涨 3%，依次为 108.15、111.3945。报价可一次跨多级，升级后重新计时。</p>
           </div>
           <p>监控币种深度调研名单里的币安 USDT 本位永续合约，排除 BTCUSDT 和 ETHUSDT。{server
             ? "启用状态保存在本地后台，关闭网页后继续监控。要停止监控，可重新打开本页关闭策略。"
@@ -547,7 +547,8 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             <p><strong>异动前横盘</strong> 振幅不超过首报设定上涨幅度（当前 {displayedUp}%）时得 100 分。超出部分每达到上涨幅度的 5% 扣 1 分，扣分向上取整，最低得 0 分。</p>
             <p id="spike-order-budget-help">首报按首投金额提交 IOC 限价买单，限价为触发价的 101%。首单成交且评分至少 60 分时，1–4 级可补仓一次，受本轮最高投入金额约束。补仓 IOC 限价为当时标记价的 101%。</p>
             <p>告警后检查 K 线。较北京时间当日开盘下跌至少 11%，或最近 16 根分钟线（含当前分钟）从开盘到收盘下跌至少 7%，该币暂停自动开仓和补仓 1 小时。若数据不全且未命中任一条件，跳过本次首单。</p>
-            <p>可拆分时，每批成交约 20% 挂止盈，成交前与另 40% 一起受阶梯止损保护。其余约 40% 由趋势止损保护。阶梯止损每 30 秒检查成交走势，趋势止损跟随 1 分钟收盘标记价，两者都无需等告警升级。</p>
+            <p>每笔成交按数量拆分为 20% 固定止盈、40% 利润保护和 40% 趋势跟踪。固定止盈成交前也受阶梯止损保护。无法拆分的余量归入阶梯止损。</p>
+            <p>首单止损从原始参考价起步。阶梯止损按告警理论门槛从 1 级开始，每 30 秒逐级确认。趋势止损按开仓以来最高的 1 分钟收盘标记价和首报设置的上涨幅度计算，只上移。两者都无需等告警升级。</p>
           </div>
         </section>
         <AlertRecords records={history} onViewTrade={(trade) => setLookup({ id: trade.id, show: "trade" })} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />

@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(first["openingOrder"]["status"], "pending");
         assert!(first.get("volume").is_none());
 
-        monitor.observe(&contract, Sample { time: trigger + 1_000, price: 107.0 }).unwrap();
+        monitor.observe(&contract, Sample { time: trigger + 1_000, price: 107.12 }).unwrap();
         monitor.observe(&contract, Sample { time: trigger + 2_000, price: 106.0 }).unwrap();
         let upgrade = store.round_alert(&round, Some(now)).unwrap().unwrap();
         assert_eq!(upgrade["level"], 2);
@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(upgrade["continuation"]["status"], "pending");
         assert!(upgrade.get("openingOrder").is_none());
 
-        monitor.observe(&contract, Sample { time: now, price: 110.0 }).unwrap();
+        monitor.observe(&contract, Sample { time: now, price: 110.3336 }).unwrap();
         let latest = store.round_alert(&round, Some(now + 1)).unwrap().unwrap();
         assert_eq!(latest["level"], 3);
         assert_eq!(latest["time"], now);

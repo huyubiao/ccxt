@@ -161,13 +161,48 @@ pub struct Move {
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SpikeLevels {
+    first_target: f64,
+    observation_step: f64,
+}
+
+impl SpikeLevels {
+    fn new(reference: f64, up: f64, observation: ObservationRule) -> Self {
+        Self {
+            first_target: reference * (1.0 + up / 100.0),
+            observation_step: (observation.up_percent / 100.0).ln_1p(),
+        }
+    }
+
+    fn reached(self, price: f64) -> u32 {
+        reached_band(self.first_target, price, self.observation_step).saturating_add(1)
+    }
+
+    fn target(self, level: u32) -> f64 {
+        self.first_target * (self.observation_step * f64::from(level - 1)).exp()
+    }
+}
+
+// Keep the original schedule for trades saved before first-target compounding.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum StopLevels {
+    Current { levels: SpikeLevels },
+    Legacy {
+        reference: f64,
+        first_level: u32,
+        first_step: f64,
+        observation_step: f64,
+        first_observation_band: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SpikeTrailing {
     started_at: i64,
-    reference: f64,
-    first_level: u32,
-    first_step: f64,
-    observation_step: f64,
-    first_observation_band: u32,
+    #[serde(flatten)]
+    schedule: StopLevels,
     pub level: u32,
     pub last_window_end: i64,
     pub pending_stop: Option<f64>,
@@ -175,14 +210,11 @@ pub(crate) struct SpikeTrailing {
 
 impl SpikeTrailing {
     pub fn new(first: Move, observation: ObservationRule) -> Self {
-        let observation_step = (observation.up_percent / 100.0).ln_1p();
         Self {
             started_at: first.sample.time,
-            reference: first.original_reference,
-            first_level: first.level,
-            first_step: (first.threshold / 100.0).ln_1p(),
-            observation_step,
-            first_observation_band: reached_band(first.original_reference, first.sample.price, observation_step),
+            schedule: StopLevels::Current {
+                levels: SpikeLevels::new(first.original_reference, first.threshold, observation),
+            },
             level: 1,
             last_window_end: first.sample.time,
             pending_stop: None,
@@ -195,20 +227,38 @@ impl SpikeTrailing {
         let reference = alert["originalReference"].as_f64()?;
         let threshold = alert["threshold"].as_f64()?;
         if reference <= 0.0 || !(MIN_PERCENT..=MAX_PERCENT).contains(&threshold) { return None; }
-        let first = first_move(reference, sample, threshold)?;
-        (alert["level"].as_u64() == Some(u64::from(first.level))).then(|| Self::new(first,
-            ObservationRule { up_percent: observation_percent, ..ObservationRule::default() }))
+        // Only older IOC trades without persisted trailing state use this fallback.
+        let first_step = (threshold / 100.0).ln_1p();
+        let first_level = reached_band(reference, sample.price, first_step);
+        if first_level == 0 || alert["level"].as_u64()? != u64::from(first_level) { return None; }
+        let observation_step = (observation_percent / 100.0).ln_1p();
+        Some(Self {
+            started_at: sample.time,
+            schedule: StopLevels::Legacy {
+                reference, first_level, first_step, observation_step,
+                first_observation_band: reached_band(reference, sample.price, observation_step),
+            },
+            level: 1,
+            last_window_end: sample.time,
+            pending_stop: None,
+        })
     }
 
     pub fn trigger(self) -> Option<f64> {
-        let exponent = if self.level <= self.first_level {
-            self.first_step * f64::from(self.level)
-        } else {
-            let band = self.first_observation_band.checked_add(self.level - self.first_level)?;
-            self.observation_step * f64::from(band)
+        if self.level == 0 { return None; }
+        let trigger = match self.schedule {
+            StopLevels::Current { levels } => levels.target(self.level),
+            StopLevels::Legacy { reference, first_level, first_step, observation_step, first_observation_band } => {
+                let exponent = if self.level <= first_level {
+                    first_step * f64::from(self.level)
+                } else {
+                    let band = first_observation_band.checked_add(self.level - first_level)?;
+                    observation_step * f64::from(band)
+                };
+                reference * exponent.exp()
+            }
         };
-        let trigger = self.reference * exponent.exp();
-        (trigger.is_finite() && trigger > self.reference).then_some(trigger)
+        (trigger.is_finite() && trigger > 0.0).then_some(trigger)
     }
 
     pub fn due_window(self, now: i64) -> Option<i64> {
@@ -222,37 +272,27 @@ impl SpikeTrailing {
 #[derive(Debug)]
 struct Series {
     latest: Move,
-    highest_band: u32,
+    levels: SpikeLevels,
     last_alert_time: i64,
 }
 
 impl Series {
     fn new(first: Move, rule: ObservationRule) -> Self {
-        let log_step = (rule.up_percent / 100.0).ln_1p();
-        let highest_band = reached_band(first.original_reference, first.sample.price, log_step);
         Self {
             latest: first,
-            highest_band,
+            levels: SpikeLevels::new(first.original_reference, first.threshold, rule),
             last_alert_time: first.sample.time,
         }
     }
 
     fn upgrade(&mut self, sample: Sample, rule: ObservationRule) -> Option<Move> {
-        let reference = self.latest.original_reference;
+        let level = self.levels.reached(sample.price);
+        if level <= self.latest.level { return None; }
         let threshold = rule.up_percent;
-        let log_step = (threshold / 100.0).ln_1p();
-        let band = reached_band(reference, sample.price, log_step);
-        if band <= self.highest_band {
-            return None;
-        }
-        let level = self.latest.level.saturating_add(band - self.highest_band);
-        let previous = reference * (log_step * f64::from(band - 1)).exp();
-        let target = reference * (log_step * f64::from(band)).exp();
+        let previous = self.levels.target(level - 1);
+        let target = self.levels.target(level);
         let change = (sample.price - previous) / previous * 100.0;
-        if level == self.latest.level || !change.is_finite() || !target.is_finite() || target <= 0.0 {
-            return None;
-        }
-        self.highest_band = band;
+        if !change.is_finite() || !target.is_finite() || target <= 0.0 { return None; }
         self.last_alert_time = sample.time;
         self.latest = Move {
             level,
@@ -298,9 +338,17 @@ impl PriceWindow {
             threshold: event["threshold"].as_f64()?, change: event["change"].as_f64()?,
             observation_minutes: event["observationMinutes"].as_u64().map(|value| value as u32),
         };
-        let mut window = Self { latest: Some(sample), ..Self::default() };
-        window.finish_first(latest, rule, Some(confirmed_at));
-        Some(window)
+        if latest.level == 0 { return None; }
+        let mut series = Series::new(latest, rule);
+        // Upgrade events carry the observation step, not the initial rise.
+        if latest.observation_minutes.is_some() && latest.level >= 2 {
+            let step = (latest.threshold / 100.0).ln_1p();
+            series.levels.first_target = latest.previous / (step * f64::from(latest.level - 2)).exp();
+        }
+        if !series.levels.first_target.is_finite() || series.levels.first_target <= 0.0 { return None; }
+        series.latest.target = series.levels.target(latest.level);
+        series.last_alert_time = confirmed_at;
+        Some(Self { latest: Some(sample), series: Some(series), ..Self::default() })
     }
 
     #[cfg(test)]
@@ -340,7 +388,7 @@ impl PriceWindow {
             self.samples.pop_front();
         }
         let reference = self.samples.iter().fold(sample.price, |lowest, prior| lowest.min(prior.price));
-        let Some(first) = first_move(reference, sample, rule.up) else {
+        let Some(first) = first_move(reference, sample, rule.up, rule.observation) else {
             self.samples.push_back(sample);
             return None;
         };
@@ -367,33 +415,24 @@ impl PriceWindow {
     }
 }
 
-fn first_move(original_reference: f64, sample: Sample, threshold: f64) -> Option<Move> {
-    let factor = 1.0 + threshold / 100.0;
-    let mut level = 0;
-    let mut target = original_reference;
-    let mut previous = original_reference;
-    loop {
-        let next = target * factor;
-        if !next.is_finite() || next <= 0.0 || next == target {
-            break;
-        }
-        let at_target = (sample.price - next).abs() <= f64::EPSILON * sample.price.max(next) * 4.0;
-        if !at_target && sample.price < next {
-            break;
-        }
-        previous = target;
-        target = next;
-        level += 1;
+fn first_move(original_reference: f64, sample: Sample, threshold: f64, observation: ObservationRule) -> Option<Move> {
+    let levels = SpikeLevels::new(original_reference, threshold, observation);
+    let first = levels.first_target;
+    if !first.is_finite() || first <= original_reference || first - sample.price > f64::EPSILON * first * 4.0 {
+        return None;
     }
-    (level > 0).then(|| Move {
+    let level = levels.reached(sample.price);
+    let target = levels.target(level);
+    let change = (sample.price - original_reference) / original_reference * 100.0;
+    (target.is_finite() && change.is_finite()).then_some(Move {
         level,
-        previous,
+        previous: original_reference,
         original_reference,
         first_trigger_time: sample.time,
         target,
         threshold,
         sample,
-        change: (sample.price - previous) / previous * 100.0,
+        change,
         observation_minutes: None,
     })
 }
@@ -441,8 +480,8 @@ mod tests {
 
     #[test]
     fn stop_windows_start_at_first_alert_and_reuse_the_existing_alert_thresholds() {
-        let first = first_move(100.0, sample(1_000, 105.0), 5.0).unwrap();
         let observation = ObservationRule { up_percent: 5.0, minutes: 15 };
+        let first = first_move(100.0, sample(1_000, 105.0), 5.0, observation).unwrap();
         let mut trailing = SpikeTrailing::new(first, observation);
         assert_eq!(trailing.trigger(), Some(105.0));
         assert_eq!(trailing.due_window(31_999), None);
@@ -456,6 +495,48 @@ mod tests {
         let upgrade = Series::new(first, observation).upgrade(sample(34_000, 111.0), observation).unwrap();
         assert_eq!(upgrade.level, 2);
         assert_eq!(trailing.trigger(), Some(upgrade.target));
+    }
+
+    #[test]
+    fn first_jump_and_upgrades_share_the_stop_schedule_without_skipping_stop_windows() {
+        let rule = Rule::default();
+        let first = first_move(100.0, sample(1_000, 116.0), rule.up, rule.observation).unwrap();
+        assert_eq!((first.level, first.previous, first.change, first.threshold), (4, 100.0, 16.0, 5.0));
+        let staged = first_move(100.0, sample(1_000, 106.0), rule.up, rule.observation).unwrap();
+        let mut series = Series::new(staged, rule.observation);
+        let mut trailing = SpikeTrailing::new(first, rule.observation);
+        assert_eq!(trailing.trigger(), Some(105.0));
+        assert!(series.upgrade(sample(2_000, 107.0), rule.observation).is_none());
+        let fourth = series.upgrade(sample(3_000, 116.0), rule.observation).unwrap();
+        assert_eq!((fourth.level, fourth.target), (4, first.target));
+        assert!((fourth.previous - 111.3945).abs() < 1e-10);
+        assert!(series.upgrade(sample(4_000, 108.0), rule.observation).is_none());
+        assert!(series.upgrade(sample(5_000, 118.1784), rule.observation).is_none());
+        let fifth = series.upgrade(sample(6_000, 118.17842505), rule.observation).unwrap();
+        assert_eq!((fifth.level, fifth.previous), (5, fourth.target));
+        for (level, expected) in [(2, 108.15), (3, 111.3945), (4, fourth.target), (5, fifth.target)] {
+            trailing.level = level;
+            let saved = serde_json::to_string(&trailing).unwrap();
+            let restored: SpikeTrailing = serde_json::from_str(&saved).unwrap();
+            assert!((restored.trigger().unwrap() - expected).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn old_stop_progress_and_pending_replacements_survive_reload() {
+        let saved = json!({
+            "startedAt":1000, "reference":100.0, "firstLevel":1, "firstStep":0.05_f64.ln_1p(),
+            "observationStep":0.03_f64.ln_1p(), "firstObservationBand":1, "level":2,
+            "lastWindowEnd":31000, "pendingStop":106.09
+        });
+        let trailing: SpikeTrailing = serde_json::from_value(saved.clone()).unwrap();
+        assert!((trailing.trigger().unwrap() - 106.09).abs() < 1e-10);
+        assert_eq!(trailing.due_window(62_000), None);
+        assert_eq!(serde_json::to_value(trailing).unwrap(), saved);
+        let alert = json!({"time":1000,"price":105,"originalReference":100,"threshold":5,"level":1});
+        let mut recovered = SpikeTrailing::from_first_alert(&alert, 3.0).unwrap();
+        recovered.level = 2;
+        assert_eq!(recovered.trigger(), trailing.trigger());
     }
 
     #[test]
@@ -486,11 +567,11 @@ mod tests {
             panic!("expected a first alert");
         };
         window.finish_first(first, rule.observation, Some(3_000));
-        let Some(upgrade) = window.observe(sample(3_200, 107.0), rule) else {
+        let Some(upgrade) = window.observe(sample(3_200, 108.15), rule) else {
             panic!("expected an upgrade while first evidence is still being collected");
         };
         assert_eq!(upgrade.level, 2);
-        let Some(next) = window.observe(sample(3_400, 110.0), rule) else {
+        let Some(next) = window.observe(sample(3_400, 111.3945), rule) else {
             panic!("expected a new upgrade while level two is being evaluated");
         };
         assert_eq!(next.level, 3);
@@ -511,7 +592,7 @@ mod tests {
         assert_eq!(first.level, 1);
         window.finish_first(first, rule.observation, Some(first.sample.time));
         assert!(window.observe(sample(3_000, 103.9), rule).is_none());
-        for (time, price, level) in [(4_000, 104.0, 2), (96_000, 108.16, 3)] {
+        for (time, price, level) in [(4_000, 107.12, 2), (96_000, 111.4048, 3)] {
             let Some(upgrade) = window.observe(sample(time, price), rule) else {
                 panic!("expected upgrade in the same series");
             };
@@ -520,13 +601,17 @@ mod tests {
             assert_eq!(upgrade.first_trigger_time, first.sample.time);
         }
         assert!(window.observe(sample(97_000, 101.0), rule).is_none());
-        assert!(window.observe(sample(98_000, 108.16), rule).is_none());
+        assert!(window.observe(sample(98_000, 111.4048), rule).is_none());
         assert!(window.observe(sample(99_000, 100.0), rule).is_none());
         assert!(window.series.is_some());
         assert!(window.observe(sample(100_000, 90.0), rule).is_none());
         assert!(window.observe(sample(101_000, 98.0), rule).is_none());
         assert!(window.observe_position(sample(600_000, 100.0), rule, true).is_none());
-        let upgrade = window.observe_position(sample(601_000, 112.49), rule, true).unwrap();
+        let saved = json!({"roundId":"TEST:1:2000","time":96000,"price":112.0,"level":3,
+            "originalReference":100.0,"previous":107.12,"threshold":4.0,"change":4.56,"observationMinutes":8});
+        let mut window = PriceWindow::restore(&saved, 96_000, rule.observation).unwrap();
+        assert!(window.observe_position(sample(600_000, 115.86), rule, true).is_none());
+        let upgrade = window.observe_position(sample(601_000, 115.860992), rule, true).unwrap();
         assert_eq!((upgrade.level, upgrade.first_trigger_time), (4, 2_000));
         assert!(window.observe(sample(602_000, 90.0), rule).is_none());
         assert!(window.observe(sample(1_081_000, 90.0), rule).is_none());
