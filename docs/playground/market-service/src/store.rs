@@ -460,37 +460,6 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn allow_spike_order(
-        &self, id: &str, owner: &str, version: i64, rule: Rule, now: i64, stage: EntryStage,
-    ) -> Result<bool> {
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !rule.enabled || !rule.continuation.auto_trade || read_rule(&tx)? != Some(rule) {
-            return Ok(false);
-        }
-        let status = if matches!(stage, EntryStage::Submitting) { "submitting" } else { "pending" };
-        let allowed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM monitor_alert WHERE id = ?
-            AND json_extract(event, '$.openingOrder.status') = ?
-            AND json_type(event, '$.openingOrder.invalidated') IS NULL
-            AND json_extract(event, '$.time') > ?
-            AND json_type(event, '$.observationMinutes') IS NULL
-            AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ? AND heartbeat > ?)
-            AND COALESCE((SELECT version FROM auto_order_strategy_stop WHERE strategyId = ?), 0) = ?)",
-            params![id, status, now - SPIKE_DEADLINE_MS, owner, now - LEASE_MS, STRATEGY, version], |row| row.get(0))?;
-        if allowed && matches!(stage, EntryStage::Claim) {
-            tx.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder.status', 'submitting') WHERE id = ?", [id])?;
-        }
-        tx.commit()?;
-        Ok(allowed)
-    }
-
-    pub fn finish_spike_opening(&self, id: &str, result: &Value) -> Result<()> {
-        self.db()?.execute("UPDATE monitor_alert SET event = json_set(event, '$.openingOrder', json(?))
-            WHERE id = ? AND json_extract(event, '$.openingOrder.status') IN ('pending', 'submitting')",
-            params![result.to_string(), id])?;
-        Ok(())
-    }
-
     pub(crate) fn allow_spike_increase(
         &self, id: &str, owner: &str, version: i64, rule: Rule, now: i64, stage: EntryStage,
     ) -> Result<bool> {
@@ -1067,13 +1036,12 @@ mod tests {
         let now = now_ms();
         store.heartbeat("owner", "connected", now).unwrap();
         for (id, age, expected) in [("fresh", SPIKE_DEADLINE_MS - 1, true), ("expired", SPIKE_DEADLINE_MS, false)] {
-            let pending = json!({"symbol":"BTCUSDT","time":now - age,
-                "openingOrder":{"status":"pending"},"continuation":{"status":"pending"}});
+            let pending = json!({"symbol":"BTCUSDT","time":now - age,"level":1,"roundId":id,
+                "continuation":{"status":"pending"}});
             assert!(store.confirm(id, &pending, rule, "owner", 0, now).unwrap());
-            store.finish_spike_evaluation(id, &json!({"status":"timed-out"})).unwrap();
-            assert_eq!(store.allow_spike_order(id, "owner", 0, rule, now, EntryStage::Claim).unwrap(), expected);
-            assert_eq!(store.allow_spike_order(id, "owner", 0, rule, now, EntryStage::Submitting).unwrap(), expected);
-            assert!(!store.allow_spike_order(id, "owner", 0, rule, now + 1, EntryStage::Submitting).unwrap());
+            assert_eq!(store.allow_spike_increase(id, "owner", 0, rule, now, EntryStage::Claim).unwrap(), expected);
+            assert_eq!(store.allow_spike_increase(id, "owner", 0, rule, now, EntryStage::Submitting).unwrap(), expected);
+            assert!(!store.allow_spike_increase(id, "owner", 0, rule, now + 1, EntryStage::Submitting).unwrap());
         }
     }
 
@@ -1084,24 +1052,24 @@ mod tests {
         rule.continuation.auto_trade = true;
         store.save_rule(rule).unwrap();
         store.heartbeat("owner", "connected", 5_000).unwrap();
-        let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,"change":5,"openingOrder":{"status":"pending"},"continuation":{"status":"pending"}});
+        let pending = json!({"symbol":"BTCUSDT","time":5000,"threshold":5,"change":5,"level":1,"continuation":{"status":"pending"}});
         assert!(store.confirm("first", &pending, rule, "owner", 0, 5_000).unwrap());
-        assert!(!store.allow_spike_order("first", "other", 0, rule, 5_000, EntryStage::Claim).unwrap());
-        assert!(store.allow_spike_order("first", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
-        assert!(!store.allow_spike_order("first", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
+        assert!(!store.allow_spike_increase("first", "other", 0, rule, 5_000, EntryStage::Claim).unwrap());
+        assert!(store.allow_spike_increase("first", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
+        assert!(!store.allow_spike_increase("first", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
         assert!(store.confirm("second", &pending, rule, "owner", 0, 5_000).unwrap());
         let mut upgrade = pending.clone();
         upgrade["observationMinutes"] = json!(15);
         assert!(store.confirm("upgrade", &upgrade, rule, "owner", 0, 5_000).unwrap());
-        assert!(!store.allow_spike_order("upgrade", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
+        assert!(!store.allow_spike_increase("upgrade", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
         store.disable_auto_trade().unwrap();
         store.save_rule(rule).unwrap();
-        assert!(!store.allow_spike_order("second", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
-        assert!(!store.allow_spike_order("first", "owner", 0, rule, 5_000, EntryStage::Submitting).unwrap());
-        store.interrupt_spike_openings("owner").unwrap();
+        assert!(!store.allow_spike_increase("second", "owner", 0, rule, 5_000, EntryStage::Claim).unwrap());
+        assert!(!store.allow_spike_increase("first", "owner", 0, rule, 5_000, EntryStage::Submitting).unwrap());
+        store.interrupt_spike_evaluations("owner", true).unwrap();
         let status = store.status(5_000).unwrap();
         let records = status["records"].as_array().unwrap();
-        let opening = |id| &records.iter().find(|row| row["id"] == id).unwrap()["event"]["openingOrder"];
+        let opening = |id| &records.iter().find(|row| row["id"] == id).unwrap()["event"]["continuation"];
         assert_eq!(opening("second")["status"], "interrupted");
         assert_eq!(opening("first")["status"], "unknown");
     }

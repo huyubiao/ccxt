@@ -4,6 +4,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { createInterface } from "node:readline";
+import { installExitConfirmation } from "./exit-confirmation.mjs";
 
 const [mode, ...extraArgs] = process.argv.slice(2);
 if (extraArgs.length || (mode !== undefined && mode !== "--production")) {
@@ -77,7 +78,7 @@ function buildRust() {
 
 function start(program, args, { env = process.env, readAddress = false } = {}) {
   const child = spawn(program, args, {
-    env, stdio: ["inherit", readAddress ? "pipe" : "inherit", "inherit"],
+    env, stdio: ["ignore", readAddress ? "pipe" : "inherit", "inherit"],
     detached: !windows, windowsHide: true,
   });
   children.add(child);
@@ -129,7 +130,7 @@ function stop() {
   }
 }
 
-process.once("SIGINT", stop);
+const restoreConsole = installExitConfirmation(stop);
 process.once("SIGTERM", stop);
 try {
   const binary = await selectBackend();
@@ -158,4 +159,7 @@ try {
   }
 } finally {
   stop();
+  await restoreConsole();
+  // A pending Windows console read can otherwise wait for one more key after shutdown.
+  if (windows && process.stdin.isTTY) process.exit(process.exitCode ?? 0);
 }

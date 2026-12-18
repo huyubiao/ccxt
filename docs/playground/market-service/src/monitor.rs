@@ -6,7 +6,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
@@ -66,7 +66,6 @@ struct Monitor {
     evaluations: JoinSet<Result<()>>,
     first_scores: HashMap<String, (i64, FirstMarketState)>,
     first_openings: HashMap<String, watch::Sender<()>>,
-    openings: JoinSet<Result<()>>,
 }
 
 pub async fn supervise(
@@ -109,7 +108,6 @@ impl Monitor {
             evaluations: JoinSet::new(),
             first_scores: HashMap::new(),
             first_openings: HashMap::new(),
-            openings: JoinSet::new(),
         }
     }
 
@@ -131,7 +129,6 @@ impl Monitor {
         while let Some(job) = self.evaluations.join_next().await {
             report_evaluation(job);
         }
-        while let Some(job) = self.openings.join_next().await { report_evaluation(job); }
         let cleanup = (|| {
             self.store.interrupt_spikes(&self.owner)?;
             self.store.interrupt_spike_evaluations(&self.owner, true)?;
@@ -241,9 +238,6 @@ impl Monitor {
                 task = self.evaluations.join_next(), if !self.evaluations.is_empty() => {
                     if let Some(task) = task { report_evaluation(task); }
                 }
-                task = self.openings.join_next(), if !self.openings.is_empty() => {
-                    if let Some(task) = task { report_evaluation(task); }
-                }
             }
             if self.contexts.is_empty() {
                 if let Some((id, symbol, time)) = self.context_queue.pop_front() {
@@ -350,10 +344,8 @@ impl Monitor {
         }
         if let Some(until) = paused_until {
             event["openingOrder"] = json!({"status":"drawdown-paused","pausedUntil":until,"error":DRAWDOWN_PAUSE_REASON});
-        } else if can_open {
-            event["openingOrder"] = json!({"status":"pending"});
-        } else if auto_open {
-            event["openingOrder"] = json!({"status":"failed","error":"跌幅保护所需的 K 线暂未齐备，跳过本次开仓。"});
+        } else if auto_open && check.is_err() {
+            event["openingOrder"] = json!({"status":"failed","error":"跌幅保护所需的 K 线暂未齐备，跳过本次补仓。"});
         }
         let can_queue = self.evaluations.len() < MAX_EVALUATIONS;
         event["continuation"] = json!({"status":if can_queue { "pending" } else { "queue-skipped" }});
@@ -387,25 +379,13 @@ impl Monitor {
             self.store.record_spike(&spike)?;
             trace.event("alert", "alerted", json!({"roundId":spike["roundId"], "level":movement.level}));
             let round_id = round_id(symbol, movement);
-            let opening = if can_open {
-                let (complete, opening) = oneshot::channel();
-                let (signal, active_round) = watch::channel(());
-                self.first_openings.insert(symbol.clone(), signal);
-                let evaluator = Arc::clone(&self.evaluator);
-                let alert_id = id.clone();
-                let owner = self.owner.clone();
-                let round = round_id.clone();
-                let contract = contract.clone();
-                let rule = self.rule;
-                let version = self.version;
-                self.openings.spawn(async move {
-                    let result = evaluator.open_first(&alert_id, &owner, version, rule, &contract, movement, &round, active_round).await;
-                    let _ = complete.send(());
-                    result
-                });
-                Some(opening)
-            } else { None };
+            self.start_watch(symbol, time)?;
             if can_queue {
+                let opening = can_open.then(|| {
+                    let (signal, active_round) = watch::channel(());
+                    self.first_openings.insert(symbol.clone(), signal);
+                    (movement, active_round)
+                });
                 let evaluator = Arc::clone(&self.evaluator);
                 let source = if first {
                     let (publish, score) = watch::channel(None);
@@ -428,7 +408,6 @@ impl Monitor {
                     trace.measure_result("evaluation_task", evaluator.evaluate(evaluation, opening)).await
                 });
             }
-            self.start_watch(symbol, time)?;
             self.store.finish_signal(&id, &self.owner)?;
             if self.context_queue.len() < CONTEXT_QUEUE_LIMIT {
                 self.context_queue.push_back((id, symbol.to_owned(), time));
@@ -719,7 +698,7 @@ mod tests {
         let alert = store.round_alert(&round, None).unwrap().unwrap();
         assert_eq!(alert["openingOrder"]["status"], "drawdown-paused");
         assert_eq!(alert["openingOrder"]["pausedUntil"], now + HOUR_MS);
-        assert!(monitor.openings.is_empty());
+        assert!(monitor.first_openings.is_empty());
         assert_eq!(monitor.evaluations.len(), 1);
         assert_eq!(store.spike_opening_paused_until("XRPUSDT", now).unwrap(), None);
 
@@ -731,7 +710,7 @@ mod tests {
         let alert = store.round_alert(&round, Some(later + 1)).unwrap().unwrap();
         assert_eq!(alert["openingOrder"]["status"], "drawdown-paused");
         assert_eq!(alert["openingOrder"]["pausedUntil"], later + DRAWDOWN_PAUSE_MS);
-        assert!(monitor.openings.is_empty());
+        assert!(monitor.first_openings.is_empty());
         monitor.evaluations.shutdown().await;
         drop(monitor);
         drop(writer);
@@ -739,7 +718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drawdown_rechecks_a_first_order_queued_before_the_drop() {
+    async fn drawdown_rechecked_after_scoring_before_entry() {
         let store = Arc::new(Store::open_memory().unwrap());
         let binance = Arc::new(Binance::new());
         let trader = Arc::new(crate::trading::Trader::new(
@@ -750,9 +729,15 @@ mod tests {
             store: store.clone(), binance: binance.clone(), trader, stop: stopped,
             slots: tokio::sync::Semaphore::new(2), candles: Some(Arc::new(CandleStore::test_ready("SOLUSDT", now_ms()))),
         });
+        let trigger = now_ms() - 2_000;
+        let hour = trigger.div_euclid(HOUR_MS) * HOUR_MS - HOUR_MS;
+        evaluator.candles.as_ref().unwrap().save(&[(crate::candles::Interval::Hour, "SOLUSDT".into(),
+            crate::candles::Candle { open_time: hour, open: 100.0, high: 101.0, low: 100.0, close: 100.0 })],
+            now_ms(), crate::candles::CandleSource::Rest).unwrap();
         let mut monitor = Monitor::new(store.clone(), binance, evaluator);
         monitor.rule = Rule { enabled: true, up: 4.0, ..Rule::default() };
         monitor.rule.continuation.auto_trade = true;
+        monitor.rule.continuation.lookback_hours = 1;
         store.save_rule(monitor.rule).unwrap();
         let now = now_ms();
         assert!(store.heartbeat(&monitor.owner, "connected", now).unwrap());
@@ -760,23 +745,24 @@ mod tests {
             id: "SOLUSDT".into(), base: "SOL".into(), quote: "USDT".into(),
             kind: "swap".into(), onboard_at: 0,
         };
-        let trigger = now - 2_000;
         monitor.observe(&contract, Sample { time: trigger - 1_000, price: 100.0 }).unwrap();
-        monitor.observe(&contract, Sample { time: trigger, price: 120.0 }).unwrap();
-        let first = monitor.openings.len();
-        assert_eq!(first, 1);
+        monitor.observe(&contract, Sample { time: trigger, price: 104.1 }).unwrap();
+        assert_eq!(monitor.watches[&contract.id].signal_time, trigger);
+        assert!(store.active_trades().unwrap().is_empty());
+        assert_eq!(monitor.first_openings.len(), 1);
         let until = now + DRAWDOWN_PAUSE_MS;
         let pause = json!({"symbol":contract.id,"time":now,"openingOrder":{"status":"drawdown-paused","pausedUntil":until}});
         assert!(store.confirm("new-alert", &pause, monitor.rule, &monitor.owner, monitor.version, now).unwrap());
-        monitor.evaluations.abort_all();
-        monitor.openings.join_next().await.unwrap().unwrap().unwrap();
+        monitor.evaluations.join_next().await.unwrap().unwrap().unwrap();
         let alert = store.round_alert(&format!("SOLUSDT:1:{trigger}"), None).unwrap().unwrap();
-        assert_eq!(alert["openingOrder"]["status"], "drawdown-paused");
-        assert_eq!(alert["openingOrder"]["pausedUntil"], until);
+        assert!(alert.get("openingOrder").is_none());
+        assert_eq!(alert["continuation"]["score"]["total"], 100);
+        assert_eq!(alert["continuation"]["status"], "add-skipped");
+        assert_eq!(alert["continuation"]["error"], DRAWDOWN_PAUSE_REASON);
     }
 
     #[tokio::test]
-    async fn upgrade_confirms_while_the_first_score_and_opening_are_pending() {
+    async fn upgrades_do_not_create_an_entry_while_scoring() {
         let store = Arc::new(Store::open_memory().unwrap());
         let binance = Arc::new(Binance::new());
         let trader = Arc::new(crate::trading::Trader::new(
@@ -806,7 +792,7 @@ mod tests {
         assert_eq!(first["threshold"], 4.0);
         assert!(first.get("marketStateBaselinePercent").is_none());
         assert_eq!(first["continuation"]["status"], "pending");
-        assert_eq!(first["openingOrder"]["status"], "pending");
+        assert!(first.get("openingOrder").is_none());
         assert!(first.get("volume").is_none());
 
         monitor.observe(&contract, Sample { time: trigger + 1_000, price: 107.12 }).unwrap();
@@ -827,8 +813,8 @@ mod tests {
 
         let first = store.round_alert(&round, None).unwrap().unwrap();
         assert_eq!(first["continuation"]["status"], "pending");
-        assert_eq!(first["openingOrder"]["status"], "pending");
-        assert_eq!(monitor.openings.len(), 1);
+        assert!(first.get("openingOrder").is_none());
+        assert_eq!(monitor.first_openings.len(), 1);
         assert_eq!(monitor.evaluations.len(), 3);
         assert_eq!(monitor.first_scores.len(), 1);
 
@@ -836,7 +822,7 @@ mod tests {
         monitor.observe(&contract, Sample { time: now + 1, price: 100.0 }).unwrap();
         assert!(old_opening.has_changed().is_ok());
         monitor.observe(&contract, Sample { time: now + 2, price: 105.0 }).unwrap();
-        assert_eq!(monitor.openings.len(), 1);
+        assert_eq!(monitor.first_openings.len(), 1);
         monitor.windows.clear();
         monitor.restore_rounds(now + 3).unwrap();
         assert!(monitor.windows[&contract.id].has_confirmed_series());

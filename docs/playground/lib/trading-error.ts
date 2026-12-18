@@ -116,17 +116,20 @@ export function describeTradingError(error: string, { mode, protection = false, 
   const timeout = error.match(/^开仓超时：价格触发后 (\d+) 秒内未能提交订单。$/);
   const limit = detail.match(/^进行中的交易已达上限 (\d+) 笔/);
   const missing = detail.match(/^交易客户端中找不到 (.+)。$/);
-  let skip = skippedEntries.get(detail);
-  if (detail === "无法核对最新成交价，跳过首单。" || detail === "未取得有效的最新成交价，已跳过首单。") {
+  // Match both historical first orders and the current score-gated orders.
+  const entryDetail = detail.replace("跳过补仓。", "跳过首单。");
+  const scored = entryDetail !== detail;
+  let skip = skippedEntries.get(entryDetail);
+  if (entryDetail === "无法核对最新成交价，跳过首单。" || entryDetail === "未取得有效的最新成交价，已跳过首单。") {
     skip = `${environment}没有返回有效的最新成交价。可能是合约未开放交易、暂无成交，或接口返回的价格为空、小于等于 0 或格式异常。`;
-  } else if (detail === "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。") {
+  } else if (entryDetail === "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。") {
     skip = `${environment}合约尚未开放交易，暂无最新成交价`;
   }
   if (opening && limit) skip = `进行中的交易已达 ${limit[1]} 笔上限`;
   if (opening && missing) skip = `${environment}的合约列表中没有 ${missing[1]}`;
   if (timeout) skip = `信号触发后 ${timeout[1]} 秒内未能提交首单`;
-  if (skip && (timeout || prefix === "开仓失败：" || (opening && !prefix))) {
-    return { message: skip, skipped: true, hint: "首单未提交到币安。" +
+  if (skip && (scored || timeout || prefix === "开仓失败：" || (opening && !prefix))) {
+    return { message: scored ? skip.replace("首单", "补仓") : skip, skipped: true, hint: (scored ? "补仓单" : "首单") + "未提交到币安。" +
       (detail.includes("取得") || detail.includes("核对") ? "请查看该环境下的合约状态和最近成交。" : "") };
   }
 

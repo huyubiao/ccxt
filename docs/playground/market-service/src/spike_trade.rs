@@ -1,10 +1,9 @@
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
 use crate::binance::{number, Binance, Contract, Endpoint, UpstreamError};
 use crate::candles::{CandleStore, HISTORY_HOURS, HOUR_MS};
@@ -25,6 +24,7 @@ const MARKET_STATE_TIMEOUT_MS: i64 = 5_000;
 const MARKET_STATE_MAX_POINTS: u8 = 100;
 const SIDEWAYS_DEDUCTION_STEP: f64 = 0.05;
 const MIN_INCREASE_SCORE: u8 = 60;
+const INCREASE_BLOCKED: &str = "本轮补仓时限、告警级别或自动下单设置已变化。";
 
 fn scored_increase_target(initial: f64, score: u8) -> Option<f64> {
     (score >= MIN_INCREASE_SCORE).then(|| initial * (1.0 + 0.04 * f64::from(score - MIN_INCREASE_SCORE)))
@@ -195,92 +195,6 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
-    pub(crate) async fn open_first(
-        &self, id: &str, owner: &str, version: i64, rule: Rule, contract: &Contract, movement: Move, round_id: &str,
-        active_round: watch::Receiver<()>,
-    ) -> Result<()> {
-        let time = movement.sample.time;
-        let first_entry = FirstEntryValidity::new(time, active_round);
-        let limit = movement.sample.price * 1.01;
-        let budget = rule.continuation.initial_notional;
-        let mut result = json!({"plannedNotional":budget,"limitPrice":limit});
-        let paused_until = AtomicI64::new(0);
-        let guard = |stage| {
-            first_entry.remaining_ms()?;
-            if *self.stop.borrow() || !self.store.allow_spike_order(id, owner, version, rule, now_ms(), stage)
-                .map_err(|error| error.to_string())?
-            {
-                first_entry.remaining_ms()?;
-                return Err("告警已中断或策略设置已变更。".into());
-            }
-            if let Some(until) = self.store.spike_opening_paused_until(&contract.id, now_ms()).map_err(|error| error.to_string())? {
-                paused_until.store(until, Ordering::Relaxed);
-                return Err(DRAWDOWN_PAUSE_REASON.into());
-            }
-            Ok(())
-        };
-        let submit = async {
-            guard(EntryStage::Pending)?;
-            let prepared = tokio::time::timeout_at(spike_deadline(time),
-                self.trader.prepare_spike_entry(contract, Side::Long, time)).await
-                .map_err(|_| FIRST_ENTRY_EXPIRED)??;
-            let Some(prepared) = prepared else { return Ok(None); };
-            let step = rule.observation.up_percent;
-            let intent = OrderIntent {
-                strategy_id: MARKET_SPIKE_ID.into(), strategy_name: MARKET_SPIKE_NAME.into(),
-                symbol: contract.id.clone(), side: Side::Long, leverage: 1,
-                entry_budget: Some(budget),
-                spike_exit: Some(SpikeExitPlan { level: movement.level, trigger_time: time,
-                    stop: movement.original_reference, target: limit * (1.0 + step / 100.0) }),
-                ioc_limit: Some(limit),
-                stop_loss_percent: (1.0 - movement.original_reference / limit) * 100.0,
-                take_profit_percent: step, limit_exit_percent: step,
-                max_hold_seconds: None,
-                note: "首报告警 IOC 限价开仓".into(),
-            };
-            let round = SpikeRound {
-                max_notional: rule.continuation.max_round_notional,
-                trailing: SpikeTrailing::new(movement, rule.observation),
-                trend_drawdown_percent: rule.up,
-                first_entry: first_entry.clone(),
-            };
-            self.trader.submit_prepared_spike(intent, prepared, round_id, round, guard).await.map(Some)
-        };
-        let status = match submit.await {
-            Ok(Some(trade)) => {
-                result["tradeId"] = trade["id"].clone();
-                result["error"] = trade["error"].clone();
-                if let Some(limit) = trade["orders"][0]["limitPrice"].as_f64() {
-                    result["limitPrice"] = json!(limit);
-                }
-                match trade["status"].as_str() {
-                    Some("opening") => "unknown",
-                    Some("failed") => "unfilled",
-                    _ => "ordered",
-                }
-            }
-            Ok(None) => "no-account",
-            Err(error) if error == DRAWDOWN_PAUSE_REASON || error.strip_prefix("开仓失败：") == Some(DRAWDOWN_PAUSE_REASON) => {
-                result["pausedUntil"] = json!(paused_until.load(Ordering::Relaxed));
-                result["error"] = json!(DRAWDOWN_PAUSE_REASON);
-                "drawdown-paused"
-            }
-            Err(error) => {
-                let status = match error.as_str() {
-                    FIRST_ENTRY_EXPIRED => "timed-out",
-                    FIRST_ENTRY_INVALIDATED => "interrupted",
-                    _ => "failed",
-                };
-                result["error"] = json!(error);
-                status
-            }
-        };
-        result["status"] = json!(status);
-        self.store.finish_spike_opening(id, &result)?;
-        SpikeTrace::new(&contract.id, time).snapshot("ioc_entry", status, result);
-        Ok(())
-    }
-
     async fn score_first(
         &self, job: &Evaluation, baseline_percent: f64, publish: &watch::Sender<Option<Metric<MarketState>>>,
     ) -> Result<Metric<MarketState>> {
@@ -307,7 +221,9 @@ impl Evaluator {
             &json!(state.as_ref().ok()), &json!(state.as_ref().err()))?;
         publish.send_replace(Some(state.clone()));
         Ok(state)
-    }    fn finish_evaluation(&self, job: &Evaluation, result: Value) -> Result<()> {
+    }
+
+    fn finish_evaluation(&self, job: &Evaluation, result: Value) -> Result<()> {
         let saved = self.store.finish_spike_evaluation(&job.id, &result);
         SpikeTrace::new(&job.contract.id, job.trigger_time).snapshot(
             "evaluation", result["status"].as_str().unwrap_or("unknown"), json!({
@@ -342,7 +258,7 @@ impl Evaluator {
             .unwrap_or_else(|| Err(MetricIssue::new("first-market-state-unavailable", Value::Null))))
     }
 
-    pub async fn evaluate(&self, job: Evaluation, opening: Option<oneshot::Receiver<()>>) -> Result<()> {
+    pub async fn evaluate(&self, job: Evaluation, opening: Option<(Move, watch::Receiver<()>)>) -> Result<()> {
         let result = self.evaluate_alert(&job, opening).await;
         if let Err(error) = &result {
             let error = error.to_string();
@@ -354,7 +270,7 @@ impl Evaluator {
         result
     }
 
-    async fn evaluate_alert(&self, job: &Evaluation, opening: Option<oneshot::Receiver<()>>) -> Result<()> {
+    async fn evaluate_alert(&self, job: &Evaluation, opening: Option<(Move, watch::Receiver<()>)>) -> Result<()> {
         let trace = SpikeTrace::new(&job.contract.id, job.trigger_time);
         let first = matches!(job.source, MarketStateSource::First { .. });
         trace.event("evaluation", "started", json!({
@@ -398,13 +314,15 @@ impl Evaluator {
         trace.event("score", "completed", json!({"total":score.total,"pricePoints":score.price_points}));
         result["status"] = json!("evaluated");
         if first && job.rule.continuation.auto_trade {
-            self.increase_after_score(job, opening, score.total, &mut result).await?;
+            if let Some((movement, active_round)) = opening {
+                self.increase_after_score(job, movement, active_round, score.total, &mut result).await?;
+            }
         }
         self.finish_evaluation(job, result)
     }
 
     async fn increase_after_score(
-        &self, job: &Evaluation, opening: Option<oneshot::Receiver<()>>, score: u8, result: &mut Value,
+        &self, job: &Evaluation, movement: Move, active_round: watch::Receiver<()>, score: u8, result: &mut Value,
     ) -> Result<()> {
         result["target"] = json!(MIN_INCREASE_SCORE);
         let Some(target) = scored_increase_target(job.rule.continuation.initial_notional, score) else {
@@ -413,32 +331,13 @@ impl Evaluator {
         };
         result["addition"] = json!(true);
         result["status"] = json!("add-skipped");
-        if self.store.spike_opening_paused_until(&job.contract.id, now_ms())?.is_some() {
-            result["error"] = json!(DRAWDOWN_PAUSE_REASON);
-            return Ok(());
-        }
-        let allowed = |stage| self.store.allow_spike_increase(&job.id, &job.owner, job.version, job.rule, now_ms(), stage);
-        if !allowed(EntryStage::Pending)? {
-            result["error"] = json!("本轮曾达到 5 级，或自动下单设置已变化。");
-            return Ok(());
-        }
-        if let Some(opening) = opening {
-            if !matches!(tokio::time::timeout_at(spike_deadline(job.trigger_time), opening).await, Ok(Ok(()))) {
-                result["status"] = json!("timed-out");
-                result["error"] = json!("首单未在补仓时限内确认。");
-                return Ok(());
-            }
-        }
-        let first = self.store.round_alert(&job.round_id, None)?.unwrap_or(Value::Null);
-        let Some(id) = first["openingOrder"]["tradeId"].as_str() else {
-            result["error"] = json!("没有已成交且可补仓的首单。");
-            return Ok(());
-        };
+        let validity = FirstEntryValidity::new(job.trigger_time, active_round);
         let guard = |stage| {
-            if *self.stop.borrow() || now_ms() >= job.trigger_time + SPIKE_DEADLINE_MS
-                || !allowed(stage).map_err(|error| error.to_string())?
-            {
-                return Err("本轮补仓时限、告警级别或自动下单设置已变化。".into());
+            validity.remaining_ms()?;
+            if *self.stop.borrow() || !self.store.allow_spike_increase(
+                &job.id, &job.owner, job.version, job.rule, now_ms(), stage,
+            ).map_err(|error| error.to_string())? {
+                return Err(INCREASE_BLOCKED.into());
             }
             if self.store.spike_opening_paused_until(&job.contract.id, now_ms()).map_err(|error| error.to_string())?.is_some() {
                 return Err(DRAWDOWN_PAUSE_REASON.into());
@@ -448,25 +347,54 @@ impl Evaluator {
         let trigger = ScoredIncreaseTrigger {
             alert_time: job.trigger_time, alert_level: job.level, score, minimum_score: MIN_INCREASE_SCORE,
         };
-        match self.trader.submit_scored_increase(id, &job.round_id, trigger, target, guard).await {
-            Ok(Some((budget, trade))) => {
-                let order = trade["orders"].as_array().and_then(|orders| orders.iter().find(|order| order["kind"] == "add-entry"));
-                result["plannedNotional"] = json!(budget);
-                result["tradeId"] = json!(id);
-                result["status"] = json!(match order.and_then(|order| order["status"].as_str()) {
+        let submit = async {
+            guard(EntryStage::Pending)?;
+            let prepared = tokio::time::timeout_at(spike_deadline(job.trigger_time),
+                self.trader.prepare_spike_entry(&job.contract, Side::Long, job.trigger_time)).await
+                .map_err(|_| FIRST_ENTRY_EXPIRED)??;
+            let Some(prepared) = prepared else { return Ok(None); };
+            let (limit, budget) = prepared.scored_terms(target, job.rule.continuation.max_round_notional);
+            result["plannedNotional"] = json!(budget);
+            let step = job.rule.observation.up_percent;
+            let intent = OrderIntent {
+                strategy_id: MARKET_SPIKE_ID.into(), strategy_name: MARKET_SPIKE_NAME.into(),
+                symbol: job.contract.id.clone(), side: Side::Long, leverage: 1,
+                entry_budget: Some(budget),
+                spike_exit: Some(SpikeExitPlan { level: movement.level, trigger_time: job.trigger_time,
+                    stop: movement.original_reference, target: limit * (1.0 + step / 100.0) }),
+                ioc_limit: Some(limit),
+                stop_loss_percent: (1.0 - movement.original_reference / limit) * 100.0,
+                take_profit_percent: step, limit_exit_percent: step,
+                max_hold_seconds: None,
+                note: format!("评分 {score} 分，IOC 限价补仓"),
+            };
+            let round = SpikeRound {
+                max_notional: job.rule.continuation.max_round_notional,
+                trailing: SpikeTrailing::new(movement, job.rule.observation),
+                trend_drawdown_percent: job.rule.up,
+                first_entry: validity.clone(),
+                trigger,
+            };
+            self.trader.submit_prepared_spike(intent, prepared, &job.round_id, round, guard).await.map(Some)
+        };
+        match submit.await {
+            Ok(Some(trade)) => {
+                result["tradeId"] = trade["id"].clone();
+                result["error"] = trade["error"].clone();
+                result["status"] = json!(match trade["orders"][0]["status"].as_str() {
                     Some("filled") => "ordered",
                     Some("canceled") => "add-unfilled",
                     _ => "unknown",
                 });
-                if let Some(error) = order.and_then(|order| order["error"].as_str()) {
-                    result["error"] = json!(error);
-                }
             }
-            Ok(None) => result["error"] = json!("本轮预算已用完，或首单当前无法补仓。"),
+            Ok(None) => result["status"] = json!("no-account"),
             Err(error) => {
-                if error != DRAWDOWN_PAUSE_REASON {
-                    result["status"] = json!("failed");
-                }
+                result["status"] = json!(match error.trim_start_matches("开仓失败：") {
+                    FIRST_ENTRY_EXPIRED => "timed-out",
+                    FIRST_ENTRY_INVALIDATED => "interrupted",
+                    DRAWDOWN_PAUSE_REASON | INCREASE_BLOCKED => "add-skipped",
+                    _ => "failed",
+                });
                 result["error"] = json!(error);
             }
         }

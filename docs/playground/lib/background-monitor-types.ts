@@ -99,6 +99,7 @@ export type BackgroundRecord = {
   lastResult: DeliveryState | null;
 };
 export type BackgroundMonitorStatus = {
+  scoreOnlyEntry?: boolean;
   configured: boolean;
   candleWarmup?: { ready: boolean; complete: number; total: number };
   rule: BackgroundRule;

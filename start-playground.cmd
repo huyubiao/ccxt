@@ -52,7 +52,7 @@ if not exist "node_modules\next\dist\bin\next" (
 
 echo Open the market lookup after Next.js is ready: %PLAYGROUND_URL%
 echo Enable or disable monitoring on the market page. Closing the browser keeps the saved monitoring rule active.
-echo Press Ctrl+C in this window to stop the server.
+echo Press Ctrl+C, then type y or Y and press Enter to stop the server.
 "%PLAYGROUND_NODE%" "scripts\start-rust-markets.mjs"
 if errorlevel 1 goto :failed
 popd

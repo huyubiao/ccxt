@@ -528,7 +528,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
             </label>}
           </div>
           {server && <form className={styles.monitorForm} onSubmit={saveContinuation}>
-            <label htmlFor="spike-initial-notional">首投金额（USDT）</label>
+            <label htmlFor="spike-initial-notional">基础补仓金额（USDT）</label>
             <input id="spike-initial-notional" type="number" min={MIN_INITIAL_NOTIONAL} step="any" required value={initialNotionalInput}
               onChange={(event) => setInitialNotionalInput(event.target.value)} aria-describedby="spike-order-budget-help" />
             <label htmlFor="spike-max-round-notional">最高投入金额（USDT）</label>
@@ -545,10 +545,13 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           <div className={styles.monitorHelp}>
             <p><strong>异动前长线走势（100 分）</strong> 只在首次告警时计算。取首报所在小时之前的 {continuation.lookbackHours} 根完整小时线，用（最高价 − 最低价）÷ 最低价计算横盘振幅。升级沿用首报得分。</p>
             <p><strong>异动前横盘</strong> 振幅不超过首报设定上涨幅度（当前 {displayedUp}%）时得 100 分。超出部分每达到上涨幅度的 5% 扣 1 分，扣分向上取整，最低得 0 分。</p>
-            <p id="spike-order-budget-help">首报按首投金额提交 IOC 限价买单，限价为触发价的 101%。首单成交且评分至少 60 分时，1–4 级可补仓一次，受本轮最高投入金额约束。补仓 IOC 限价为当时标记价的 101%。</p>
-            <p>告警后检查 K 线。较北京时间当日开盘下跌至少 11%，或最近 16 根分钟线（含当前分钟）从开盘到收盘下跌至少 7%，该币暂停自动开仓和补仓 1 小时。若数据不全且未命中任一条件，跳过本次首单。</p>
+            {server && background.data && !background.data.scoreOnlyEntry && (
+              <p role="alert">当前后台仍会在首报时下单。重启行情服务后，以下评分补仓规则才会生效。</p>
+            )}
+            <p id="spike-order-budget-help">首报后立即监控并评分，不预先下单。达到 60 分且本轮未达到过 5 级时，立即尝试一次 IOC 限价补仓，限价为标记价的 101%。60 分按基础补仓金额计算，每多 1 分增加基础金额的 4%，不超过本轮和账户单笔上限。</p>
+            <p>告警后检查 K 线。较北京时间当日开盘下跌至少 11%，或最近 16 根分钟线（含当前分钟）从开盘到收盘下跌至少 7%，该币暂停自动补仓 1 小时。若数据不全且未命中任一条件，跳过本次补仓。</p>
             <p>每笔成交按数量拆分为 20% 固定止盈、40% 利润保护和 40% 趋势跟踪。固定止盈成交前也受阶梯止损保护。无法拆分的余量归入阶梯止损。</p>
-            <p>首单止损从原始参考价起步。阶梯止损按告警理论门槛从 1 级开始，每 30 秒逐级确认。趋势止损按开仓以来最高的 1 分钟收盘标记价和首报设置的上涨幅度计算，只上移。两者都无需等告警升级。</p>
+            <p>补仓止损从原始参考价起步。阶梯止损按告警理论门槛从 1 级开始，每 30 秒逐级确认。趋势止损按开仓以来最高的 1 分钟收盘标记价和首报设置的上涨幅度计算，只上移。两者都无需等告警升级。</p>
           </div>
         </section>
         <AlertRecords records={history} onViewTrade={(trade) => setLookup({ id: trade.id, show: "trade" })} trades={trading.data?.trades} canDelete={recordsReady && canEdit} onDelete={deleteAlertRecords} />

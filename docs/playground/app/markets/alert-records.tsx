@@ -40,7 +40,7 @@ function continuationFailure(row: AlertHistoryRow, trades: readonly Trade[]) {
   // A saved alert may predate reconciliation of the IOC fill.
   if (result.status === "unknown" && result.addition) {
     const order = relatedTrade(row, trades)?.orders.find((item) =>
-      item.kind === "add-entry" && item.increaseTrigger?.alertTime === row.time);
+      (item.kind === "entry" || item.kind === "add-entry") && item.increaseTrigger?.alertTime === row.time);
     if (order?.status === "filled" && confirmedExecution(order)) {
       return { label: "已补仓", reason: "下单记录已确认补仓成交", reconciled: true };
     }
@@ -51,7 +51,7 @@ function continuationFailure(row: AlertHistoryRow, trades: readonly Trade[]) {
   if (!error.startsWith(protectionFailurePrefix)) {
     const trade = result.tradeId ? trades.find((item) => item.id === result.tradeId) : undefined;
     const issue = describeTradingError(error, { mode: trade?.mode, opening: !result.addition });
-    return { label: issue.skipped ? "已跳过开仓" : label, reason: issue.message, hint: issue.hint };
+    return { label: issue.skipped ? (result.addition ? "已跳过补仓" : "已跳过开仓") : label, reason: issue.message, hint: issue.hint };
   }
 
   const raw = error.slice(protectionFailurePrefix.length);
@@ -216,7 +216,7 @@ export function AlertScoreDetails({ row, trades }: { row: AlertHistoryRow; trade
       {openingOrder.pausedUntil != null && <ScoreMetric label="暂停至">
         <time dateTime={new Date(openingOrder.pausedUntil).toISOString()}>{formatTime.format(openingOrder.pausedUntil)}</time>
       </ScoreMetric>}
-      {openingOrder.plannedNotional != null && <ScoreMetric label="首投金额">{formatMarketAmount(openingOrder.plannedNotional)} USDT</ScoreMetric>}
+      {openingOrder.plannedNotional != null && <ScoreMetric label="历史首单金额">{formatMarketAmount(openingOrder.plannedNotional)} USDT</ScoreMetric>}
       {openingOrder.limitPrice != null && <ScoreMetric label="买入限价">{formatPrice(openingOrder.limitPrice)} USDT</ScoreMetric>}
       {opening.fill && <ScoreMetric label="实际成交">{opening.fill.filled} / {opening.entry?.amount}</ScoreMetric>}
       {opening.reason && <ScoreMetric label="原因">{opening.reason}</ScoreMetric>}
@@ -285,7 +285,7 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
   const filtered = highest.filter((row) => {
     const trade = linked.get(row);
     return matchesRecord(row.symbol, row.time, symbol, date) && (!level || row.level === Number(level)) &&
-      (!scope || (scope === "active" ? trade && isTradeActive(trade) : scope === "linked" ? trade : members(row).some((item) => item.openingOrder)));
+      (!scope || (scope === "active" ? trade && isTradeActive(trade) : scope === "linked" ? trade : members(row).some((item) => item.openingOrder && item.openingOrder.status !== "drawdown-paused" && item.openingOrder.limitPrice != null)));
   });
   const { selected, count, deleting, error, deletedCount, allSelected, partlySelected, select, selectAll, deleteSelected } =
     useRecordSelection(filtered, spikeKey, {
@@ -353,7 +353,7 @@ export default function AlertRecords({ records, trades = [], canDelete, onDelete
             <select aria-label="筛选关联交易" value={scope} disabled={deleting}
               onChange={(event) => { setScope(event.target.value); selectAll(false); }}>
               <option value="">全部告警</option><option value="active">仅看进行中</option>
-              <option value="linked">有关联交易</option><option value="first">有首单记录</option>
+              <option value="linked">有关联交易</option><option value="first">有历史首单记录</option>
             </select>
             <button type="button" disabled={deleting || !(symbol || date || level || scope)}
               onClick={() => { setSymbol(""); setDate(""); setLevel(""); setScope(""); selectAll(false); }}>清空筛选</button>
