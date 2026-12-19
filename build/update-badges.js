@@ -27,7 +27,6 @@ function updateExchangeCount (fileName) {
 }
 
 updateExchangeCount ('./README.md')
-updateExchangeCount ('./python/README.md')
 
 log.bright.green ('Badges updated successfully.')
 

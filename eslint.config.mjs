@@ -320,33 +320,6 @@ export default [
         },
     },
     {
-        files: ['examples/ts/**/*.ts'],
-        languageOptions: sharedLanguageOptions,
-        plugins: sharedPlugins,
-        settings: sharedSettings,
-        rules: {
-            ...mainRulesWithoutJsdoc,
-            'no-console': 'off',
-            'import/no-named-as-default-member': 'off',
-            'init-declarations': 'error',
-            'new-cap': 'off',
-            'no-multiple-empty-lines': ['error', { 'max': 2 }],
-            'no-shadow': 'off',
-            'no-use-before-define': ['error', {
-                'functions': false,
-                'classes': true,
-                'variables': true,
-                'allowNamedExports': false,
-            }],
-            'padding-line-between-statements': ['warn',
-                { 'blankLine': 'always', 'prev': 'directive', 'next': '*' },
-                { 'blankLine': 'always', 'prev': '*', 'next': 'cjs-export' },
-                { 'blankLine': 'always', 'prev': '*', 'next': 'export' },
-                { 'blankLine': 'always', 'prev': '*', 'next': 'function' },
-            ],
-        },
-    },
-    {
         // exchange sources must not reassign parameters (write new values to fresh typed locals)
         files: ['ts/src/*.ts', 'ts/src/pro/*.ts', 'ts/src/base/Exchange.ts', 'ts/src/base/PredictionExchange.ts'],
         rules: {

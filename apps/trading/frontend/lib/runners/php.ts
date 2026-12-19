@@ -2,13 +2,9 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { runWithFile, type OnChunk, type RunResult } from "./sandbox";
 
-// Prefer the composer install (scripts/setup-runtimes.sh). Fall back to the
-// monorepo's ccxt.php, which is itself the autoloader.
 function resolveAutoload(): string | undefined {
   const vendorAutoload = path.join(process.cwd(), "runtime", "php", "vendor", "autoload.php");
   if (existsSync(vendorAutoload)) return vendorAutoload;
-  const monorepoAutoload = path.join(process.cwd(), "..", "..", "..", "ccxt.php");
-  if (existsSync(monorepoAutoload)) return monorepoAutoload;
   return undefined;
 }
 

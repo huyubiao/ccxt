@@ -4,8 +4,6 @@
 #
 .vs
 .vscode
-# Safety net: setuptools intermediate output. Primary fix is build_base=python/build
-# in pyproject.toml / setup.cfg so this path is never written.
 build/lib/
 build/bdist.*/
 build/temp.*/
@@ -30,13 +28,6 @@ yarn.lock
 keys.local.json
 nbproject/
 vendor/
-.php-cs-fixer.cache
-python/build/
-python/dist/
-python/package-lock.json
-python/package.json
-python/keys.json
-python/LICENSE.txt
 __pycache__
 .env
 *.swp
@@ -55,9 +46,6 @@ debug/
 target/
 # The runner provides rust/target as a symlink; `target/` only matches directories.
 /rust/target
-go/main
-go/tests/main
-go/cli/cli
 
 # Local per-machine Claude Code agent settings (should never be committed)
 .claude/settings.local.json
@@ -106,4 +94,4 @@ rust/tests.bin
 # Local documentation (WIP / uncommitted)
 rust/BUILD_OPTIMIZATION.md
 PR_RESPONSE.md
-
+/dist/

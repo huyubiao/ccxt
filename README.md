@@ -1,4 +1,12 @@
-# CCXT – CryptoCurrency eXchange Trading Library
+# 私人交易项目
+
+交易应用位于 [apps/trading](apps/trading/README.md)。Windows 使用 [start-trading.cmd](start-trading.cmd) 启动。应用的依赖和测试命令见交易应用说明。
+
+本仓库不再维护上游文档站、示例集、Wiki 及 Java、C#、Go、Python、PHP SDK 的本地构建与发布。交易应用的多语言运行器继续使用各自安装的依赖。下方保留 CCXT 上游资料，完整示例可在 [CCXT 仓库](https://github.com/ccxt/ccxt/tree/master/examples) 查阅。
+
+根目录 JS SDK 的 CommonJS 和浏览器版本需先安装开发依赖并运行 `npm run bundle` 生成 `dist/`。交易应用无需此步骤。
+
+## CCXT – CryptoCurrency eXchange Trading Library
 
 [![NPM Downloads](https://img.shields.io/npm/dy/ccxt.svg)](https://www.npmjs.com/package/ccxt) [![npm](https://img.shields.io/npm/v/ccxt.svg)](https://npmjs.com/package/ccxt) [![PyPI](https://img.shields.io/pypi/v/ccxt.svg)](https://pypi.python.org/pypi/ccxt) [![NuGet version](https://img.shields.io/nuget/v/ccxt)](https://www.nuget.org/packages/ccxt) [![GoDoc](https://img.shields.io/github/v/tag/ccxt/ccxt?label=go)](https://godoc.org/github.com/ccxt/ccxt/go/v4) [![Mvn](https://badges.mvnrepository.com/badge/io.github.ccxt/ccxt/badge.svg?label=mvn)](https://mvnrepository.com/artifact/io.github.ccxt/ccxt) [![Packagist](https://img.shields.io/packagist/v/ccxt/ccxt)](https://packagist.org/packages/ccxt/ccxt) [![Crates.io](https://img.shields.io/crates/v/ccxt.svg)](https://crates.io/crates/ccxt) [![Supported Exchanges](https://img.shields.io/badge/exchanges-104-blue.svg)](https://github.com/ccxt/ccxt/wiki/Exchange-Markets) [![CCXT Chat in Telegram](https://telegram-badge.vercel.app/api/telegram-badge?channelId=@ccxt_chat&label=chat)](https://t.me/ccxt_chat) [![CCXT Discord Server](https://img.shields.io/discord/690203284119617602?logo=discord&logoColor=white)](https://discord.gg/ccxt) [![Follow CCXT at x.com](https://img.shields.io/twitter/follow/ccxt_official.svg?style=social&label=CCXT)](https://x.com/ccxt_official)
 
@@ -759,7 +767,7 @@ trades, error := exchange.FetchMyTrades(ccxt.withFetchMyTradesSymbol("BTC/USDT")
 
 Lastly, just because the signature dictates that some argument like `symbol` is optional, it will depend from exchange to exchange and you might need to provide it to avoid getting a `SymbolRequired` error.
 
-You can check different examples in the `examples/go` folder.
+See the [upstream Go examples](https://github.com/ccxt/ccxt/tree/master/examples/go).
 
 ### Java
 
@@ -1037,7 +1045,7 @@ let symbols = vec!["BTC/USDT".to_string(), "ETH/USDT".to_string()];
 let trades = exchange.watch_trades_for_symbols(symbols, None, None, Params::none()).await?;
 ```
 
-You can check different examples in the `examples/rust` folder.
+See the [upstream Rust examples](https://github.com/ccxt/ccxt/tree/master/examples/rust).
 
 ## Rate limiting
 

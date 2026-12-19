@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Check if changes are relevant
-CHECK_DIRECTORIES="ts/ python/ccxt/ php/ build/"
+CHECK_DIRECTORIES="ts/ build/"
 
 MODIFIED_FILES=$(git diff --name-only upstream/master)
 HAS_RELEVANT_CHANGES=false
@@ -35,24 +35,6 @@ fi
 if [ $ESLINT_EXIT_CODE -ne 0 ]; then
     echo "ESLint failed, check the TypeScript files..."
     exit $ESLINT_EXIT_CODE
-fi
-
-# Run python linting
-npm run check-python-style
-PYTHON_EXIT_CODE=$?
-
-if [ $PYTHON_EXIT_CODE -ne 0 ]; then
-    echo "Python linting failed, check the Python files..."
-    exit $PYTHON_EXIT_CODE
-fi
-
-# Run PHP linting
-npm run check-php-syntax
-PHP_EXIT_CODE=$?
-
-if [ $PHP_EXIT_CODE -ne 0 ]; then
-    echo "PHP linting failed, check the PHP files..."
-    exit $PHP_EXIT_CODE
 fi
 
 echo "All checks passed, pushing..."

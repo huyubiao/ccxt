@@ -3,7 +3,7 @@
 A tests launcher. Runs tests for all languages and all exchanges, in
 parallel, with a humanized error reporting.
 
-Usage: node run-tests [--php] [--js] [--python] [--python-async] [exchange] [method|symbol]
+Usage: node run-tests [--js] [--ts] [exchange] [method|symbol]
 
 --------------------------------------------------------------------------- */
 
@@ -24,13 +24,6 @@ const [,, ...args] = process.argv
 const langKeys = {
     '--ts': false,      // run TypeScript tests only
     '--js': false,      // run JavaScript tests only
-    '--php': false,     // run PHP tests only
-    '--python': false,  // run Python 3 tests only
-    '--python-async': false, // run Python 3 async tests only
-    '--csharp': false,  // run C# tests only
-    '--php-async': false,    // run php async tests only,
-    '--go': false,      // run GO tests only
-    '--java': false,    // run Java tests only
     '--rust': false,
 }
 
@@ -80,19 +73,19 @@ for (const arg of args) {
 }
 
 if (maxConcurrency === undefined) {
-    const lightLangKeys = [ '--js', '--ts', '--python', '--python-async', '--php', '--php-async' ]
+    const lightLangKeys = [ '--js', '--ts' ]
     const selectedLangs = Object.keys (langKeys).filter (key => langKeys[key])
     const onlyLightLangs = (selectedLangs.length > 0) && selectedLangs.every (key => lightLangKeys.includes (key))
     // Live tests are network-bound: the processes sit in epoll/futex waiting on exchange
     // endpoints, so concurrency is limited by memory, not CPU. A rust tests.bin holds
     // ~100-270 MB, so 20 is affordable and keeps the lane from serialising on latency.
     const onlyRust = (selectedLangs.length === 1) && langKeys['--rust']
-    maxConcurrency = langKeys['--java'] ? 3 : ((onlyLightLangs || onlyRust) ? 20 : 5)
+    maxConcurrency = ((onlyLightLangs || onlyRust) ? 20 : 5)
 }
 
 const wsFlag = exchangeSpecificFlags['--ws'] ? 'WS': '';
 
-const timeoutSeconds = wsFlag ? (langKeys['--java'] ? 180 : 120) : 250;
+const timeoutSeconds = wsFlag ? 120 : 250;
 
 const SHOW_TIMER = debugKeys['--show-timer'];
 if (SHOW_TIMER) {
@@ -326,19 +319,6 @@ const sequentialMap = async (input, fn) => {
     return result
 }
 
-// const getJavaArgs = (args) => {
-//     let res = "--args=\"";
-//     for (const arg of args) {
-//         res += `${arg.trim()} `;
-//     }
-//     res += `"`;
-//     return [res];
-// }
-
-const getJavaArgs = (args) => {
-    return `--args=${args.map(a => a.trim()).join(' ')}`;
-};
-
 //  ------------------------------------------------------------------------ //
 
 const percentsDone = () => ((numExchangesTested / exchanges.length) * 100).toFixed (0) + '%';
@@ -377,26 +357,16 @@ const testExchange = async (exchange) => {
         args.push(method);
     }
     args = args.concat(exchangeOptions)
-    // pass it to the test(ts/py/php) script too
+    // pass it to the test(ts/js) script too
     if (debugKeys['--info']) {
         args.push ('--info')
     }
-    // CI can pass a prebuilt tests binary (see go-app.yml) so live tests don't pay the
-    // full single-package recompile of go/v4 that `go run` triggers on a fresh runner
-    const goExec = process.env.GO_TESTS_BINARY ? [ process.env.GO_TESTS_BINARY ] : [ 'go', 'run', '-C', 'go', './tests/main.go' ];
-    // same for rust (see rust.yml): `cargo run` re-checks freshness and rebuilds the whole
+    // Reuse the Rust binary from CI (see rust.yml): `cargo run` rebuilds the whole
     // workspace on a fresh runner, which the build job has already paid for
     const rustExec = process.env.RUST_TESTS_BINARY ? [ process.env.RUST_TESTS_BINARY ] : [ 'cargo', 'run', '--quiet', '--manifest-path', 'rust/tests/Cargo.toml', '--bin', 'ti-rust', '--' ];
     let allTests = [
         { key: '--js',           language: 'JavaScript',   exec: ['node',      'js/src/test/tests.init.js',                     ...args] },
-        { key: '--python-async', language: 'Python Async', exec: ['python3',   'python/ccxt/test/tests_init.py',          ...args] },
-        { key: '--php-async',    language: 'PHP Async',    exec: ['php', '-f', 'php/test/tests_init.php',                 ...args] },
-        { key: '--csharp',       language: 'C#',           exec: ['dotnet', 'run', '--project', 'cs/tests/tests.csproj',  ...args] },
         { key: '--ts',           language: 'TypeScript',   exec: ['node',  '--import', 'tsx', 'ts/src/test/tests.init.ts',      ...args] },
-        { key: '--python',       language: 'Python',       exec: ['python3',   'python/ccxt/test/tests_init.py',  '--sync',  ...args] },
-        { key: '--php',          language: 'PHP',          exec: ['php', '-f', 'php/test/tests_init.php', '--', '--sync',  ...args] },
-        { key: '--go',           language: 'GO',           exec: [ ...goExec,          ...args] },
-        { key: '--java',         language: 'Java',         exec: [ './java/gradlew', '-p', 'java', 'tests:run', getJavaArgs(args)] },
         { key: '--rust',         language: 'Rust',         exec: [ ...rustExec,        ...args] },
     ];
 
@@ -407,18 +377,6 @@ const testExchange = async (exchange) => {
         selectedTests = allTests.filter (t => langKeys[t.key]);
     } else {
         selectedTests = allTests.filter (t => t.key !== '--ts'); // exclude TypeScript when running all tests without specific languages
-    }
-
-    // remove skipped tests
-    if (skipSettings[exchange]) {
-        if (skipSettings[exchange].skipCSharp)   selectedTests = selectedTests.filter (t => t.key !== '--csharp'); 
-        if (skipSettings[exchange].skipPhpAsync) selectedTests = selectedTests.filter (t => t.key !== '--php-async');
-        if (skipSettings[exchange].skipPythonAsync) selectedTests = selectedTests.filter (t => t.key !== '--python-async');
-        if (skipSettings[exchange].skipJava) selectedTests = selectedTests.filter (t => t.key !== '--java');
-    }
-    // if it's WS tests, then remove sync versions (php & python) from queue
-    if (wsFlag) {
-        selectedTests = selectedTests.filter (t => t.key !== '--python' && t.key !== '--php');
     }
 
     const completeTests  = await sequentialMap (selectedTests, async test => Object.assign (test, await execWithRetry (...test.exec)));

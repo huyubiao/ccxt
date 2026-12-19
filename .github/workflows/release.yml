@@ -39,57 +39,12 @@ jobs:
           fetch-depth: 2
           clean: false
           fetch-tags: true
-      - name: Setup PHP with PECL extension
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.5'
-          # cache: true
-          ini-values: |
-            zend.assertions=1
-            display_errors=On
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-      - name: create usr/share/dotnet folder
-        run: |
-          sudo mkdir -p /usr/share/dotnet
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-          run: |
-            sudo mkdir -p /usr/share/dotnet
-      - name: Set up JDK
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'   # or '20' – but match what :lib is targeting
       - name: Install NPM dependencies
         run: npm ci
-      - name: Composer install
-        run: composer install
-      - name: Install python dependencies
-        run: pip install -r build/ci-requirements.txt
-      - name: Install Python build tools
-        run: pip install build twine
       - name: export exchanges (remove later)
         run: npm run export-exchanges
       - name: Pre-transpile
         run: npm run pre-transpile
-      - name: Transpile Go
-        run: npm run force-transpileGO
-      - name: Build Go
-        run: npm run buildGO
-      - name: Transpile Python and PHP
-        run: npm run force-transpile-fast
-      - name: Transpile C#
-        run: npm run force-transpileCS
-      - name: Build C#
-        run: npm run buildCS
-      - name: Transpile Java
-        run: npm run force-transpileJava
-      - name: Build Java
-        run: npm run buildJava
       - name: Install Rust toolchain
         run: |
           if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
@@ -100,10 +55,6 @@ jobs:
         run: npm run transpileRust
       - name: Build Rust
         run: npm run buildRust
-      - name: Check Python syntax
-        run: npm run check-python-syntax
-      - name: Check PHP syntax
-        run: npm run check-php-syntax
       - name: Update badges
         run: npm run update-badges
       - name: Base tests Rest
@@ -122,8 +73,6 @@ jobs:
         run: npm run commonjs-test
       - name: Package Test
         run: npm run package-test
-      - name: Freshness Test
-        run: npm run test-freshness
       - name: Set new Version
         run: |
           npm config set git-tag-version=false
@@ -224,9 +173,6 @@ jobs:
                  return 1
                }
 
-               git tag -a "go/${VERSION}" -m "${COMMIT_MESSAGE}"
-               push_tag "go/${VERSION}"
-
                git tag -a "${VERSION}" -m "${COMMIT_MESSAGE}"
                push_tag "${VERSION}"
 
@@ -276,24 +222,6 @@ jobs:
           publish ccxt
           publish ccxt-pro
           publish ccxt-prediction
-      - name: Deploy Python Package
-        run: python -m build --outdir python/dist
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-            packages-dir: 'python/dist'
-            print_hash: true
-      - name: C# Release Build
-        run: npm run buildCSRelease
-      - name: NuGet login (OIDC - temp API key)
-        id: login
-        uses: NuGet/login@v1
-        with:
-          user: carlosmiei
-      - name: Deploy C# Package
-        run: ./cs/deploy.sh;
-        env:
-          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -302,18 +230,3 @@ jobs:
       - run: npm publish --provenance
         env:
           NPM_CONFIG_PROVENANCE: true
-      - name: Publish Java package
-        env:
-          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKey }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyId }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyPassword }}
-          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralUsername }}
-          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralPassword }}
-        run: npm run publishJava
-      - name: Publish Go node_modules
-        env:
-          VERSION: ${{ env.NPM_VERSION }}
-        run: |
-          cd go/
-          GOPROXY=proxy.golang.org go list -m github.com/ccxt/ccxt/go/v4@$VERSION
-          cd ..

@@ -49,30 +49,6 @@ async function vssEverything () {
 
     vss ('./ts/ccxt.ts',                                 "const version = '{version}'",                                                 version)
     vss ('./ts/src/base/Exchange.ts',                    "static ccxtVersion = '{version}'",                                            version)
-    vss ('./dist/ccxt.browser.js',                       "const version = '{version}'",                                                 version)
-    vss ('./dist/ccxt.browser.min.js',                   "const ps=\"{version}\"",                                                      version)
-    vss ('./dist/cjs/ccxt.js',                           "const version = '{version}'",                                                 version)
-    vss ('./php/Exchange.php',                           "$version = '{version}'",                                                      version)
-    vss ('./php/Exchange.php',                           "public static $ccxt_version = '{version}'",                                   version)
-    vss ('./php/async/Exchange.php',                     "VERSION = '{version}'",                                                       version)
-    vss ('./php/async/Exchange.php',                     "$version = '{version}'",                                                      version)
-    vss ('./php/Exchange.php',                           "VERSION = '{version}'",                                                       version)
-    vss ('./pyproject.toml',                             "version = \"{version}\"",                                                   version)
-    vss ('./python/ccxt/__init__.py',                    "__version__ = '{version}'",                                                   version)
-    vss ('./python/ccxt/base/exchange.py',               "__version__ = '{version}'",                                                   version)
-    vss ('./python/ccxt/async_support/__init__.py',      "__version__ = '{version}'",                                                   version)
-    vss ('./python/ccxt/async_support/base/exchange.py', "__version__ = '{version}'",                                                   version)
-    vss ('./python/ccxt/pro/__init__.py',                "__version__ = '{version}'",                                                   version)
-    vss ('./python/ccxt/prediction/__init__.py',         "__version__ = '{version}'",                                                   version)
-    vss ('./cs/ccxt/base/Exchange.MetaData.cs',          "public static string ccxtVersion = \"{version}\";",                           version)
-    vss ('./cs/ccxt/ccxt.csproj',                         "<PackageVersion>{version}</PackageVersion>",                                 version)
-    vss ('./cs/ccxt/ccxt.csproj',                         "<AssemblyVersion>{version}</AssemblyVersion>",                               version)
-    vss ('./cs/ccxt/ccxt.csproj',                         "<FileVersion>{version}</FileVersion>",                                       version)
-    vss ('./go/v4/exchange_metadata.go',                 "var Version string = \"{version}\"",                                          version)
-    vss ('./go/v4/pro/exchange_metadata.go',                 "var Version string = \"{version}\"",                                      version)
-    vss ('./go/v4/prediction/exchange_metadata.go',          "var Version string = \"{version}\"",                                      version)
-    vss ('./java/lib/src/main/java/io/github/ccxt/Version.java', "public static final String VERSION = \"{version}\";",                 version)
-    vss ('./java/gradle.properties',                          "version={version}",                                                      version)
 
     // Rust crates. The package version is the FIRST `version = "x.y.z"` in each
     // manifest (it sits in [package]), and the inter-crate path dependencies
@@ -89,10 +65,8 @@ async function vssEverything () {
     vss ('./rust/ccxt-pro/Cargo.toml',        'path = "../ccxt-base", version = "{version}"',                 version)
     vss ('./rust/ccxt-prediction/Cargo.toml', 'path = "../ccxt-base", version = "{version}"',                 version)
 
-    // vss ('./python/ccxt/pro/base/exchange.py',           "__version__ = '{version}'",   version)
 
     vss ('./README.md',       "ccxt@{version}", version, true)
-    vss ('./wiki/Install.md', "ccxt@{version}", version, true)
 
     log.bright.green ('Version single-sourced successfully.')
 }

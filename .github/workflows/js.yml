@@ -90,14 +90,9 @@ jobs:
       if: github.ref == 'refs/heads/master'
       run: |
         rm -rf js/
-    - name: Check base types are in sync with ts/src/base/types.ts
-      run: npm run transpile-types-check
     - name: Pre-transpile and transpile TS
       if: env.important_modified == 'true'
       run: npm run pre-transpile-js
-    - name: Build JS Docs
-      if: env.important_modified == 'true'
-      run: npm run build-docs
     - name: Pre-transpile and transpile TS (Simplified)
       if: env.important_modified == 'false'
       run: npm run pre-transpile-js-simple
@@ -200,7 +195,7 @@ jobs:
         git remote set-url origin \
           "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-        git add js/ dist/ wiki/ README.md ts/ccxt.ts ts/src/abstract/ examples/
+        git add js/ README.md ts/ccxt.ts ts/src/abstract/
 
         if git diff --cached --quiet; then
           echo "No changes to commit."
@@ -221,8 +216,6 @@ jobs:
         done
         echo "push failed after 5 attempts"
         exit 1
-        # NB: the wiki/*.md committed above is mirrored to the ccxt/ccxt.wiki repo by the
-        # mirror-wiki job in docs-fumadocs.yml (on release / docs changes / manual dispatch).
 
   live-tests:
     needs: build

@@ -17,10 +17,6 @@ EXCHANGE="$1"
 # always operate from the repo root, regardless of where the script is invoked from
 cd "$(dirname "$0")/.."
 
-# capitalize the first letter for Java class names (POSIX replacement for ${EXCHANGE:0:1}/${EXCHANGE:1})
-FIRST=$(printf '%s' "$EXCHANGE" | cut -c1 | tr '[:lower:]' '[:upper:]')
-REST=$(printf '%s' "$EXCHANGE" | cut -c2-)
-CAPITALIZED="${FIRST}${REST}"
 
 echo "Delisting exchange: $EXCHANGE"
 
@@ -52,37 +48,6 @@ js/src/pro/${EXCHANGE}.js
 js/src/pro/${EXCHANGE}.d.ts
 js/src/abstract/${EXCHANGE}.js
 js/src/abstract/${EXCHANGE}.d.ts
-# dist (CJS build)
-dist/cjs/src/${EXCHANGE}.js
-dist/cjs/src/pro/${EXCHANGE}.js
-dist/cjs/src/abstract/${EXCHANGE}.js
-# Python
-python/ccxt/${EXCHANGE}.py
-python/ccxt/async_support/${EXCHANGE}.py
-python/ccxt/pro/${EXCHANGE}.py
-python/ccxt/abstract/${EXCHANGE}.py
-# PHP
-php/${EXCHANGE}.php
-php/async/${EXCHANGE}.php
-php/pro/${EXCHANGE}.php
-php/abstract/${EXCHANGE}.php
-php/async/abstract/${EXCHANGE}.php
-# C#
-cs/ccxt/api/${EXCHANGE}.cs
-cs/ccxt/exchanges/${EXCHANGE}.cs
-cs/ccxt/exchanges/pro/${EXCHANGE}.cs
-cs/ccxt/exchanges/pro/wrappers/${EXCHANGE}.cs
-cs/ccxt/wrappers/${EXCHANGE}.cs
-# Go
-go/v4/${EXCHANGE}.go
-go/v4/${EXCHANGE}_api.go
-go/v4/pro/${EXCHANGE}.go
-# Java
-java/lib/src/main/java/io/github/ccxt/api/${CAPITALIZED}Api.java
-java/lib/src/main/java/io/github/ccxt/exchanges/${CAPITALIZED}.java
-java/lib/src/main/java/io/github/ccxt/exchanges/${CAPITALIZED}Core.java
-java/lib/src/main/java/io/github/ccxt/exchanges/pro/${CAPITALIZED}.java
-java/lib/src/main/java/io/github/ccxt/exchanges/pro/${CAPITALIZED}Core.java
 # Rust (transpiled cores, implicit api, typed wrappers)
 rust/ccxt-base/src/exchanges/${EXCHANGE}.rs
 rust/ccxt-base/src/exchanges/${EXCHANGE}_api.rs

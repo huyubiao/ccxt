@@ -10,8 +10,6 @@ import log from 'ololog'
 import ts from 'typescript6';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { applyJavaImports } from './javaUtilImports.js';
-import { goPredictionEndpointBody, goPredictionNeedsCcxtImport } from './go-pred-endpoint.js';
 
 const HTTP_METHODS = [ 'get', 'post', 'put', 'delete', 'patch' ];
 
@@ -241,12 +239,6 @@ function returnTypesOfFiles (files: string[]): ReturnTypes {
 
 // const JS_PATH = './js/src/abstract/';
 const TS_PATH = './ts/src/abstract/';
-const PHP_PATH = './php/abstract/'
-const ASYNC_PHP_PATH = './php/async/abstract/'
-const CSHARP_PATH = './cs/ccxt/api/';
-const PY_PATH = './python/ccxt/abstract/'
-const GO_PATH = './go/v4/'
-const JAVA_PATH = './java/lib/src/main/java/io/github/ccxt/api/'
 const RUST_PATH = './rust/ccxt-base/src/exchanges/'
 const RUST_PREDICTION_PATH = './rust/ccxt-base/src/prediction/'
 const IDEN = '    ';
@@ -309,179 +301,6 @@ function typescriptImportedTypes (exchange: string): string[] {
     return imported;
 }
 
-// -------------------------------------------------------------------------
-// The same per-endpoint shape, spelled for the other ports.
-//
-// A declared shape is a fact about the decoded JSON body, so it is worth the
-// same in every language — but not every language can carry it in the same
-// place. PHP, Python, C# and Java can express it where a caller and a type
-// checker will both see it; Go cannot narrow its generated signature without
-// dropping the panic-string-on-channel error multiplexing, so there the shape
-// is documented rather than declared. Each mapping is derived from the one
-// storedReturnTypes map, so all six languages stay in step with the api leaf
-// by construction.
-// -------------------------------------------------------------------------
-
-// the members a declared shape can be built out of, per language
-const PHPDOC_RETURN_TYPES: Dict = {
-    'Dict': 'array<string, mixed>',
-    'List': 'list<mixed>',
-    'string': 'string',
-};
-const PYTHON_RETURN_ALIASES: Dict = {
-    'Dict': '_Dict',
-    'List': '_List',
-    'string': 'str',
-};
-// C# and Java get the concrete runtime types their JSON decoders actually
-// produce, so the declared type is castable rather than merely descriptive:
-// JsonHelper.Deserialize builds Dictionary<string, object> / List<object>
-// (Exchange.JSONHelper.cs), and Jackson's Object binding builds
-// LinkedHashMap / ArrayList, which satisfy Map<String, Object> / List<Object>.
-const CSHARP_RETURN_TYPES: Dict = {
-    'Dict': 'Dictionary<string, object>',
-    'List': 'List<object>',
-    'string': 'string',
-};
-const JAVA_RETURN_TYPES: Dict = {
-    'Dict': 'java.util.Map<String, Object>',
-    'List': 'java.util.List<Object>',
-    'string': 'String',
-};
-const PROSE_RETURN_SHAPES: Dict = {
-    'Dict': 'a JSON object',
-    'List': 'a JSON array',
-    'string': 'a JSON scalar',
-};
-
-// split a declared type into its union members ('Dict | List' -> [Dict, List])
-function returnTypeMembers (exchange: string, method: string): string[] {
-    return typescriptReturnType (exchange, method).split ('|').map ((name) => name.trim ());
-}
-
-// the PHPDoc type for one generated method. PHP has one `array` for both an
-// object and a list, so a native `: array` throws the Dict/List distinction
-// away; the PHPStan/Psalm array shapes keep it next to the coarse native
-// return type (see phpNativeReturnType).
-function phpdocReturnType (exchange: string, method: string): string {
-    const members = returnTypeMembers (exchange, method).map ((name) => PHPDOC_RETURN_TYPES[name] || 'mixed');
-    return members.join ('|');
-}
-
-// native PHP return type for the *sync* abstract only. Dict and List both
-// collapse to `array`; string stays `string`; multi-shape unions become
-// `array|string` (PHP 8). Empty string means "no native hint" (unknown
-// member). Async abstracts strip this suffix when derived — their request()
-// returns a Promise, not the decoded body.
-function phpNativeReturnType (exchange: string, method: string): string {
-    const members = returnTypeMembers (exchange, method);
-    const native: string[] = [];
-    for (const name of members) {
-        let part = '';
-        if ((name === 'Dict') || (name === 'List')) {
-            part = 'array';
-        } else if (name === 'string') {
-            part = 'string';
-        } else {
-            return '';
-        }
-        if (!native.includes (part)) {
-            native.push (part);
-        }
-    }
-    return native.join ('|');
-}
-
-// the Python type argument for one generated method, as an alias declared in
-// the generated module's header (see createPyHeader): subscripting the alias
-// once per module is what keeps the ~14k Entry constructions cheap.
-function pythonReturnType (exchange: string, method: string): string {
-    const members = returnTypeMembers (exchange, method);
-    const mapped = members.map ((name) => PYTHON_RETURN_ALIASES[name] || '_Any');
-    if (mapped.length === 1) {
-        return mapped[0];
-    }
-    return mapped.join (' | ');
-}
-
-// the Python aliases one generated module actually uses, so a module that only
-// answers with objects does not declare a list alias it never mentions
-function pythonUsedAliases (exchange: string): string[] {
-    const used: string[] = [];
-    const methods = storedCamelCaseMethods[exchange] || [];
-    for (const method of methods) {
-        for (const name of returnTypeMembers (exchange, method)) {
-            const alias = PYTHON_RETURN_ALIASES[name] || '_Any';
-            if ((alias[0] === '_') && !used.includes (alias)) {
-                used.push (alias);
-            }
-        }
-    }
-    return used;
-}
-
-// storedPyMethods[exchange][1] is the alias block, left empty by createPyHeader
-// for the same reason the TypeScript import line is: the set of shapes an
-// exchange answers with is only known after generateImplicitMethodNames ran.
-// Aliases are builtins (list/dict/object) — no typing import.
-function finalizePythonAliases (exchange: string) {
-    const aliases = pythonUsedAliases (exchange);
-    if (!aliases.length) {
-        storedPyMethods[exchange][1] = '';
-        return;
-    }
-    const spelled: Dict = {
-        '_Dict': 'dict[str, object]',
-        '_List': 'list[object]',
-        '_Any': 'object',
-    };
-    // builtins on the Python 3.10 floor — no typing import
-    const lines: string[] = [];
-    for (const alias of aliases) {
-        lines.push (alias + ' = ' + spelled[alias]);
-    }
-    storedPyMethods[exchange][1] = lines.join ('\n') + '\n';
-}
-
-// a one-line prose description of the decoded body, for the languages whose
-// generated signature cannot be narrowed (see createImplicitMethodsGo for why)
-function proseReturnShape (exchange: string, method: string): string {
-    const members = returnTypeMembers (exchange, method).map ((name) => PROSE_RETURN_SHAPES[name]);
-    if (members.includes (undefined)) {
-        return 'a decoded JSON value';
-    }
-    if (members.length === 1) {
-        return members[0];
-    }
-    return members.slice (0, -1).join (', ') + ' or ' + members[members.length - 1];
-}
-
-// The C#/Java type argument for one generated method. Both languages have an
-// invariant generic return (Task<T>, CompletableFuture<T>) and no union type,
-// so a multi-member shape has no honest narrowing: the least upper bound of
-// Dict/List/string is the root type itself. Those endpoints keep the widest
-// type and say why in the doc comment rather than pretending to a shape the
-// caller would have to re-test anyway.
-function narrowedReturnType (exchange: string, method: string, spelling: Dict, widest: string): string {
-    const members = returnTypeMembers (exchange, method);
-    if (members.length !== 1) {
-        return widest;
-    }
-    return spelling[members[0]] || widest;
-}
-
-function csharpReturnType (exchange: string, method: string): string {
-    return narrowedReturnType (exchange, method, CSHARP_RETURN_TYPES, 'object');
-}
-
-function javaReturnType (exchange: string, method: string): string {
-    return narrowedReturnType (exchange, method, JAVA_RETURN_TYPES, 'Object');
-}
-
-// whether a generated method kept the widest type because its shape is a union
-function isUnionShape (exchange: string, method: string): boolean {
-    return returnTypeMembers (exchange, method).length !== 1;
-}
 
 // storedTypeScriptMethods[exchange][1] is the `import { ... } from base/types.js`
 // line, left empty by createTypescriptHeader because the set of types an
@@ -499,26 +318,14 @@ function finalizeTypescriptImport (exchange: string) {
 }
 
 let storedCamelCaseMethods: Dict = {};
-let storedUnderscoreMethods: Dict = {};
 let storedTypeScriptMethods: Dict = {};
-let storedCSharpMethods: Dict = {};
 let storedContext: Dict = {};
 // exchange id -> camelCase method name -> the TypeScript type declared for that
 // endpoint by the `as Endpoint<...>` assertion on its api leaf in describe()
 let storedReturnTypes: Dict = {};
-let storedPhpMethods: Dict = {};
-let storedPyMethods: Dict = {};
-let storedGoMethods: Dict = {};
-let storedJavaMethods: Dict = {};
 let storedRustMethods: Dict = {};
-// exchange id -> name of the class it derives from ('Exchange' when it derives
-// straight from the base). Used by the Go emitter to skip endpoints the parent
-// core already declares (see createImplicitMethodsGo).
+// exchange id -> name of the class it derives from ('Exchange' for a direct subclass).
 let storedParents: Dict = {};
-// exchange id -> set of endpoint names reachable in the class's OWN api tree
-// (`instance.api`). The Go emitter bakes the TransformedApi entry into a wrapper
-// only for these (see createImplicitMethodsGo).
-let storedResolvableNames: Dict = {};
 // pro id -> its pro parent, for pro classes that extend the parent's pro class rather
 // than their own rest class: they get their endpoints from abstract/pro/<id>.ts
 let storedDetachedPro: Dict = {};
@@ -530,17 +337,10 @@ let isPrediction = false;
 
 function resetStoredMethods () {
     storedCamelCaseMethods = {};
-    storedUnderscoreMethods = {};
     storedTypeScriptMethods = {};
-    storedCSharpMethods = {};
     storedContext = {};
     storedReturnTypes = {};
-    storedPhpMethods = {};
-    storedPyMethods = {};
-    storedGoMethods = {};
-    storedJavaMethods = {};
     storedParents = {};
-    storedResolvableNames = {};
     storedDetachedPro = {};
 }
 
@@ -549,11 +349,6 @@ const [,, ...args] = process.argv
 const langKeys = {
     '--ts': false,
     '--js': false,
-    '--php': false,
-    '--python': false,
-    '--csharp': false,
-    '--go': false,
-    '--java': false,
     '--rust': false,
 }
 
@@ -646,10 +441,7 @@ function getPreamble () {
 
 //-------------------------------------------------------------------------
 
-// resolvable walks an api tree and maps each derived camelCase endpoint name to
-// the tree data the Go emitter can bake (endpoint, path chain, verb, resolved
-// cost), without touching the stored* state.
-function generateImplicitMethodNames(id: string, api: string, paths: string[] = [], resolvable?: Map<string, Dict>){
+function generateImplicitMethodNames(id: string, api: string, paths: string[] = []){
     const keys = Object.keys(api);
     for (const key of keys){
         let value = api[key];
@@ -683,102 +475,28 @@ function generateImplicitMethodNames(id: string, api: string, paths: string[] = 
                         config = { 'cost': config }
                     }
                 }
-                if (resolvable) {
-                    resolvable.set (camelCasePath, { endpoint, paths, method: key.toUpperCase (), goCost: endpointCost (config) })
-                    continue
-                }
                 storedCamelCaseMethods[id].push (camelCasePath)
-                let underscorePath = result.map (x => x.toLowerCase ()).join ('_')
-                storedUnderscoreMethods[id].push (underscorePath)
                 // Nothing has to be stripped from the config here: the response
                 // shape is declared as an erased type assertion on the api leaf
                 // (`{ 'cost': 1 } as Endpoint<List>`), so it never becomes a
                 // key of the runtime object and cannot reach the rate limiter in
                 // any language. It is read straight from the TypeScript source
                 // by populateImplicitMethods, into storedReturnTypes.
-                const pyConfig = JSON.stringify (config).replace (/:/g, ': ').replace (/"/g, "'").replace (/,/g, ', ')
-                const phpConfig = JSON.stringify (config).replace (/{/g, 'array(').replace (/:/g, ' => ').replace (/}/g, ')').replace (/,/g, ', ')
                 storedContext[id].push ({
                     endpoint,
                     paths,
                     tsPath: tsLiteral (paths),
                     tsConfig: tsLiteral (config),
-                    phpPath: 'array(' + paths.map (x => `'${x}'`).join (', ') + ')',
-                    pyPath: '[' + paths.map (x => `'${x}'`).join (', ') + ']',
-                    phpConfig: phpConfig,
-                    pyConfig: pyConfig,
                     method: key.toUpperCase (),
                 })
             }
         } else {
-            generateImplicitMethodNames(id, value, paths.concat([ key ]), resolvable)
+            generateImplicitMethodNames(id, value, paths.concat([ key ]))
         }
     }
 }
 
 //-------------------------------------------------------------------------
-
-function createImplicitMethodsPython(){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    for (const index in exchanges) {
-        const exchange = exchanges[index];
-        const camelCaseMethods = storedCamelCaseMethods[exchange];
-        const underscoreMethods = storedUnderscoreMethods[exchange]
-
-        const pythonMethods = underscoreMethods.map ((method, idx) => {
-            const i = idx % underscoreMethods.length
-            const camelCaseMethod = camelCaseMethods[i]
-            const context = storedContext[exchange][i]
-            return `${IDEN}${method} = ${camelCaseMethod} = Entry[${pythonReturnType (exchange, camelCaseMethod)}]('${context.endpoint}', ${context.pyPath}, '${context.method}', ${context.pyConfig})`
-        })
-        storedPyMethods[exchange] = storedPyMethods[exchange].concat (pythonMethods)
-        finalizePythonAliases (exchange)
-    }
-}
-
-// -------------------------------------------------------------------------
-
-function createImplicitMethodsPhp(){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    for (const index in exchanges) {
-        const exchange = exchanges[index];
-        const camelCaseMethods = storedCamelCaseMethods[exchange];
-        const underscoreMethods = storedUnderscoreMethods[exchange]
-
-        const phpMethods = underscoreMethods.concat (camelCaseMethods).map ((method, idx) => {
-            const i = idx % underscoreMethods.length
-            const context = storedContext[exchange][i]
-            // storedReturnTypes is keyed by the camelCase name, and the two name
-            // arrays are filled in lockstep by generateImplicitMethodNames, so
-            // index i is the same endpoint in both halves of this concat
-            const bodyShape = phpdocReturnType (exchange, camelCaseMethods[i])
-            // prediction abstracts are async-only (PredictionExchange); normal
-            // REST is written as sync first and rewritten for php/async/abstract
-            if (isPrediction) {
-                return `${IDEN}/**
-${IDEN} * @return \\React\\Promise\\PromiseInterface<${bodyShape}>
-${IDEN} */
-${IDEN}public function ${method}($params = array()): \\React\\Promise\\PromiseInterface {
-${IDEN}${IDEN}return $this->request('${context.endpoint}', ${context.phpPath}, '${context.method}', $params, ${context.phpConfig});
-${IDEN}}`
-            }
-            // Sync REST: shape stays in @return only. A native `: array` TypeErrors when
-            // the transport hands back a raw string (error page / some STATIC_RESPONSE
-            // fixtures), which is a real runtime path handleRestResponse already allows.
-            return `${IDEN}/**
-${IDEN} * @return ${bodyShape}
-${IDEN} */
-${IDEN}public function ${method}($params = array()) {
-${IDEN}${IDEN}return $this->request('${context.endpoint}', ${context.phpPath}, '${context.method}', $params, ${context.phpConfig});
-${IDEN}}`
-        })
-
-        phpMethods.push ('}')
-        storedPhpMethods[exchange] = storedPhpMethods[exchange].concat (phpMethods)
-    }
-}
-
-// -------------------------------------------------------------------------
 
 function createImplicitMethodsTs(){
     const exchanges = Object.keys(storedCamelCaseMethods);
@@ -828,97 +546,13 @@ function typescriptMethod (exchange: string, method: string, context: Dict, inhe
     ].join ('\n')
 }
 
-// -------------------------------------------------------------------------
-
-function createImplicitMethodsCSharp(){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    for (const index in exchanges) {
-        const exchange = exchanges[index];
-        const methodNames = storedCamelCaseMethods[exchange];
-
-        const methods =  methodNames.map(method=> {
-            // The declared shape lands on the signature, because callAsync is
-            // generic and JsonHelper.Deserialize builds exactly the runtime
-            // types spelled in CSHARP_RETURN_TYPES (Dictionary<string, object>
-            // for a JSON object, List<object> for a JSON array) — the narrowing
-            // is a fact about the decoded body, not a hint.
-            //
-            // Task<T> is invariant, so `Task<Dictionary<string, object>> is
-            // Task<object>` is false: every reflective/dynamic await site has
-            // to normalize through Exchange.AsTaskOfObject (callDynamically,
-            // callDynamicallyAsync, PromiseAll, spawn, and the test harness's
-            // callExchangeMethodDynamically all do). And callAsync<T> never
-            // answers default(T) for a non-null body it could not narrow — a
-            // silent null there is what emptied parseBalance/parseTicker
-            // results under STATIC_RESPONSE; it raises instead, naming the
-            // endpoint and both shapes.
-            //
-            // A union shape has no honest narrowing (the least upper bound of
-            // Dict/List/string is object itself), so those endpoints keep
-            // object and say so in the doc comment.
-            const returns = csharpReturnType (exchange, method);
-            const shape = isUnionShape (exchange, method)
-                ? `${proseReturnShape (exchange, method)}, so this endpoint keeps object`
-                : proseReturnShape (exchange, method);
-            return [
-                `${IDEN}/// <summary>Calls the ${method} endpoint.</summary>`,
-                `${IDEN}/// <returns>${shape}</returns>`,
-                `${IDEN}public async Task<${returns}> ${method} (object parameters = null)`,
-                `${IDEN}{`,
-                `${IDEN}${IDEN}return await this.callAsync<${returns}> ("${method}",parameters);`,
-                `${IDEN}}`,
-                ``,
-            ].join('\n')
-        });
-        methods.push ('}')
-       storedCSharpMethods[exchange] = storedCSharpMethods[exchange].concat (methods)
-    }
-}
-
-// -------------------------------------------------------------------------
-
-function createImplicitMethodsJava(){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    for (const index in exchanges) {
-        const exchange = exchanges[index];
-        const methodNames = storedCamelCaseMethods[exchange];
-
-        const methods =  methodNames.map(method=> {
-            // callAsync is generic, so the declared shape lands on the
-            // signature itself. The types are fully qualified because the
-            // generated api classes import nothing but io.github.ccxt.Exchange.
-            const returns = javaReturnType (exchange, method);
-            const shape = isUnionShape (exchange, method)
-                ? `${proseReturnShape (exchange, method)}, so this endpoint keeps Object`
-                : proseReturnShape (exchange, method);
-            return [
-                `${IDEN}/**`,
-                `${IDEN} * Calls the ${method} endpoint.`,
-                `${IDEN} *`,
-                `${IDEN} * @param optionalArgs the request parameters`,
-                `${IDEN} * @return ${shape}`,
-                `${IDEN} */`,
-                `${IDEN}public java.util.concurrent.CompletableFuture<${returns}>  ${method} (Object... optionalArgs)`,
-                `${IDEN}{`,
-                `${IDEN}${IDEN}return this.callAsync ("${method}", optionalArgs);`,
-                `${IDEN}}`,
-                ``,
-            ].join('\n')
-        });
-        methods.push ('}')
-       storedJavaMethods[exchange] = storedJavaMethods[exchange].concat (methods)
-    }
-}
-
 //-------------------------------------------------------------------------
 
 // Mirror of `build/rustTranspiler.ts::toSnakeCase` so the names we emit
 // match the keys the rust transpiler registers in the implicit-api
 // dispatch table (e.g. `sapiGetCopyTradingFuturesUserStatus` →
 // `sapi_get_copy_trading_futures_user_status`, NOT the dumber
-// `sapi_get_copytrading_futures_userstatus` we'd get from
-// `storedUnderscoreMethods` which lowercases segments without
-// preserving camel boundaries).
+// `sapi_get_copytrading_futures_userstatus` we'd get from lowercasing entire segments).
 function toRustSnakeCase (s: string): string {
     return s
         .replace (/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
@@ -953,157 +587,6 @@ function createImplicitMethodsRust(){
     }
 }
 
-// the price of an endpoint as callEndpoint resolves it out of the TransformedApi
-// entry: config['cost'], a bare numeric config, or the 1 default. Only a whole
-// number is bakeable: the ported api dict carries a fractional cost as the source
-// expression that produced it (`10 / 3`), which Go evaluates by integer division,
-// so a fractional cost returns null and keeps the runtime dispatch.
-function endpointCost (config: any): number | null {
-    if (typeof config === 'number') {
-        return Number.isInteger (config) ? config : null;
-    }
-    if (config === null || config === undefined) {
-        return 1;
-    }
-    if (typeof config === 'object' && !Array.isArray (config)) {
-        const cost = config['cost'];
-        if (cost === undefined) {
-            return 1;
-        }
-        return (typeof cost === 'number' && Number.isInteger (cost)) ? cost : null;
-    }
-    return null;
-}
-
-// Body of a generated Go endpoint wrapper. When the class's own api tree
-// declares the endpoint, the lookup callEndpoint performs is replaced by the
-// entry itself — path, path chain, verb and cost are baked from that same tree,
-// and args are thinned the way callEndpoint thins them (GetArg(args, 0, nil), an
-// empty headers dict, nil body). Every other endpoint keeps the runtime
-// dispatch: its TransformedApi table has no entry, so it resolves to nil today.
-function goBakes (resolvable: any): boolean {
-    return !!(resolvable && typeof resolvable.goCost === 'number' && typeof resolvable.endpoint === 'string');
-}
-
-// Go spelling of a declared shape as a channel element. The same channel also carries the
-// transport's recovered panic string, so the element is a carrier over the value: the shape
-// narrows without giving up the failure path.
-const GO_RETURN_TYPES: Dict = {
-    'Dict': 'map[string]any',
-    'List': '[]any',
-    'string': 'string',
-};
-
-// the element of a generated Go endpoint channel. A union or an undeclared shape has no
-// member that would be honest for every response, and the runtime dispatch is not asserted
-// by the api leaf, so both keep the widest element.
-function goChannelElement (exchange: string, method: string, resolvable: any): string {
-    if (!goBakes (resolvable)) {
-        return 'any'
-    }
-    const members = returnTypeMembers (exchange, method)
-    const element = (members.length === 1) ? GO_RETURN_TYPES[members[0]] : undefined
-    return element || 'any'
-}
-
-// the channel type as written in the signature; the carrier is package-local in ccxt and is
-// reached through the ccxt import in ccxtprediction
-function goChannelType (element: string, pkgPrefix: string): string {
-    return (element === 'any') ? (pkgPrefix + 'AsyncResult[any]') : (pkgPrefix + 'EndpointResult[' + element + ']')
-}
-
-function goEndpointBody (method: string, resolvable: any, callEndpoint: string, pkgPrefix: string, element: string): string {
-    if (!goBakes (resolvable)) {
-        return `\treturn this.${callEndpoint}("${method}", args...)`
-    }
-    const paths: string[] = resolvable.paths || []
-    // the api argument is always the []string of walked path levels
-    const api = `[]string{${paths.map (x => JSON.stringify (x)).join (', ')}}`
-    const call = `${JSON.stringify (resolvable.endpoint)}, ${api}, ${JSON.stringify (resolvable.method)}, ${pkgPrefix}GetArg(args, 0, nil), map[string]any{}, nil, map[string]any{"cost": float64(${resolvable.goCost})}`
-    if (element === 'any') {
-        return `\treturn this.Fetch2Async(${call})`
-    }
-    return `\treturn ${pkgPrefix}Fetch2Result[${element}](this, ${call})`
-}
-
-function createImplicitMethodsGo(){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    for (const index in exchanges) {
-        const exchange = exchanges[index];
-        const methodNames = storedCamelCaseMethods[exchange];
-
-        // const reusableMethod = [
-        //     `func (this *${exchange}) callEndpointAsync(endpointName string, args ...any) <-chan any {`,
-        //     `   parameters := GetArg(args, 0, nil)`,
-        //     `   ch := make(chan any)`,
-        //     `   go func() {`,
-        //     `       defer close(ch)`,
-        //     `       defer func() {`,
-        //     `           if r := recover(); r != nil {`,
-        //     `               ch <- "panic:" + ToString(r)`,
-        //     `           }`,
-        //     `       }()`,
-        //     `       ch <- (<-this.callEndpoint (endpointName, parameters))`,
-        //     `       PanicOnError(ch)`,
-        //     `   }()`,
-        //     `   return ch`,
-        //     `}`,
-        //     ``
-        // ].join('\n');
-
-        // prediction exchanges live in their own package (ccxtprediction), so they
-        // cannot access the unexported callEndpointAsync from package ccxt — use the
-        // exported wrapper instead
-        const callEndpoint = isPrediction ? 'CallEndpointAsync' : 'callEndpointAsync';
-        // prediction exchanges live in package ccxtprediction and take the
-        // package-level helpers through the ccxt import (GetArg is not re-exported
-        // into that package)
-        const pkgPrefix = isPrediction ? 'ccxt.' : '';
-        // A derived exchange's core embeds its parent's core in Go
-        // (`type BinanceusCore struct { BinanceCore }`), so every endpoint the parent
-        // already declares is promoted onto the child receiver. Re-emitting those
-        // stubs on the child adds nothing but duplication, so only emit the endpoints
-        // the child actually adds. The lookup stays inside the current pass because
-        // the prediction pass emits a different body (exported CallEndpointAsync).
-        const parent = storedParents[exchange];
-        const inherited = {};
-        if (parent !== undefined && parent in storedCamelCaseMethods) {
-            for (const parentMethod of storedCamelCaseMethods[parent]) {
-                inherited[capitalize(parentMethod)] = true;
-            }
-        }
-        const ownMethodNames = methodNames.filter (method => !(capitalize(method) in inherited));
-        const resolvable: Map<string, Dict> = storedResolvableNames[exchange] || new Map<string, Dict> ();
-        const methods = ownMethodNames.map(method => {
-            const own = resolvable.get (method);
-            const element = goChannelElement (exchange, method, own);
-            return [
-                `// ${capitalize(method)} returns a channel that yields ${proseReturnShape (exchange, method)}.`,
-                `func (this *${capitalize(exchange)}) ${capitalize(method)}(args ...any) <-chan ${goChannelType (element, pkgPrefix)} {`,
-                isPrediction ? goPredictionEndpointBody (goEndpointBody (method, own, callEndpoint, pkgPrefix, element)) : goEndpointBody (method, own, callEndpoint, pkgPrefix, element),
-                `}`,
-                ``,
-            ].join('\n')
-            // return [
-            //     `${IDEN}func (this *${exchange}) ${capitalize(method)} (args ...any) <-chan any {`,
-            //     `${IDEN}${IDEN}parameters := GetArg(args, 0, nil)`,
-            //     `${IDEN}${IDEN}return this.callEndpoint ("${method}", parameters);`,
-            //     `${IDEN}}`,
-            //     ``,
-            // ].join('\n')
-        });
-        // methods.unshift (reusableMethod);
-        if (isPrediction && goPredictionNeedsCcxtImport (methods)) {
-            // baked bodies (GetArg) and every channel type (AsyncResult) name package ccxt
-            storedGoMethods[exchange].push (`import ccxt "github.com/ccxt/ccxt/go/v4"`, '')
-        }
-        storedGoMethods[exchange] = storedGoMethods[exchange].concat (methods)
-    }
-}
-
-
-//-------------------------------------------------------------------------
-
 async function editFiles (path: string, methods: Dict, extension: string) {
     const exchanges = Object.keys (storedCamelCaseMethods);
     fs.mkdirSync (path, { recursive: true });
@@ -1134,40 +617,11 @@ async function unlinkFiles (path: string, extension: string) {
 
 // -------------------------------------------------------------------------
 
-async function editAPIFilesCSharp(subdir = ''){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    fs.mkdirSync(CSHARP_PATH + subdir, { recursive: true });
-    const files = exchanges.map(ex => CSHARP_PATH + subdir + ex + '.cs');
-    await Promise.all(files.map((path, idx) => writeFile(path, storedCSharpMethods[exchanges[idx]].join ('\n'))))
-}
-
-// -------------------------------------------------------------------------
-
-async function editAPIFilesGo(subdir = ''){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    fs.mkdirSync(GO_PATH + subdir, { recursive: true });
-    const files = exchanges.map(ex => GO_PATH + subdir + ex + '_api.go');
-    await Promise.all(files.map((path, idx) => writeFile(path, storedGoMethods[exchanges[idx]].join ('\n'))))
-}
-
 async function editAPIFilesRust(basePath = RUST_PATH){
     const exchanges = Object.keys(storedCamelCaseMethods);
     const files = exchanges.map(ex => basePath + ex + '_api.rs');
     await Promise.all(files.map((path, idx) => writeFile(path, storedRustMethods[exchanges[idx]].join ('\n') + '\n')))
 }
-
-async function editAPIFilesJava(subdir = ''){
-    const exchanges = Object.keys(storedCamelCaseMethods);
-    // The api/ dir is auto-generated and not committed (see java/.gitignore),
-    // so on a fresh clone it doesn't exist yet — fs.writeFile won't create
-    // the parent dir on its own. mkdir -p first so this script works whether
-    // the dir is already populated (CI rebuild) or empty (first run).
-    fs.mkdirSync(JAVA_PATH + subdir, { recursive: true });
-    const files = exchanges.map(ex => JAVA_PATH + subdir + capitalize(ex) + 'Api.java');
-    await Promise.all(files.map((path, idx) => writeFile(path, applyJavaImports (storedJavaMethods[exchanges[idx]].join ('\n')))))
-}
-
-//-------------------------------------------------------------------------
 
 function createTypescriptHeader(instance: Exchange, parent: string){
     const exchange = instance.id;
@@ -1191,53 +645,6 @@ function createTypescriptHeader(instance: Exchange, parent: string){
     storedTypeScriptMethods[exchange] = [ getPreamble (), importType, importParent, '', typescriptHeader, typescriptFooter ];
 }
 
-//-------------------------------------------------------------------------
-
-function createPhpHeader(instance: Exchange, parent: string){
-    const exchange = instance.id;
-    // prediction-market exchanges are async-only and flattened: their abstract extends
-    // \ccxt\prediction\PredictionExchange (itself extends the ReactPHP \ccxt\async\Exchange)
-    const phpParent = (parent === 'Exchange' && isPrediction) ? '\\ccxt\\prediction\\PredictionExchange' : '\\ccxt\\' + parent;
-    const phpHeader = `abstract class ${instance.id} extends ${phpParent} {`
-    const phpNamespace = isPrediction ? 'ccxt\\abstract\\prediction' : 'ccxt\\abstract';
-    const phpPreamble = `<?php
-
-namespace ${phpNamespace};
-
-// PLEASE DO NOT EDIT THIS FILE, IT IS GENERATED AND WILL BE OVERWRITTEN:
-// https://github.com/ccxt/ccxt/blob/master/CONTRIBUTING.md#how-to-contribute-code
-`
-    storedPhpMethods[exchange] = [ phpPreamble, '', phpHeader ]
-}
-
-//-------------------------------------------------------------------------
-
-function createPyHeader(instance: Exchange, parent: string){
-    const exchange = instance.id;
-    const pyImports = 'from ccxt.base.types import Entry'
-    const pyHeader = 'class ImplicitAPI:'
-    storedPyMethods[exchange] = [ pyImports, '', '', pyHeader ]
-}
-// -------------------------------------------------------------------------
-
-function createCSharpHeader(exchange: Exchange, parent: string){
-    const namespace = isPrediction ? 'namespace ccxt.prediction;' : 'namespace ccxt;'
-    // prediction-market exchanges extend PredictionExchange (itself extends Exchange)
-    const csParent = (parent === 'Exchange' && isPrediction) ? 'PredictionExchange' : parent;
-    const header = `public partial class ${exchange.id} : ${csParent}\n{\n    public ${exchange.id} (object args = null): base(args) {}\n`;
-    storedCSharpMethods[exchange.id] = [ getPreamble(), namespace, '', header];
-}
-
-// -------------------------------------------------------------------------
-
-function createGoHeader(exchange: Exchange, parent: string){
-    const namespace = isPrediction ? 'package ccxtprediction' : 'package ccxt'
-    storedParents[exchange.id] = parent;
-    storedGoMethods[exchange.id] = [ getPreamble(), namespace, ''];
-}
-
-// -------------------------------------------------------------------------
-
 function createRustHeader(exchange: Exchange, parent: string){
     // Two-line preamble + import block. Each Rust api file lives next to
     // its `<id>.rs` sibling and adds `impl <CapitalizedId>Core` methods.
@@ -1259,28 +666,6 @@ function createRustHeader(exchange: Exchange, parent: string){
 }
 
 // -------------------------------------------------------------------------
-
-function createJavaHeader(exchange: Exchange, parent: string){
-    // prediction-market exchanges extend PredictionExchange (itself extends Exchange)
-    const baseParent = (parent === 'Exchange' && isPrediction) ? 'PredictionExchange' : parent;
-    const capParent = (baseParent === 'Exchange' || baseParent === 'PredictionExchange') ? baseParent : capitalize(baseParent);
-    const parentImport = (baseParent === 'Exchange' || baseParent === 'PredictionExchange') ? `import io.github.ccxt.${capParent}` : `import io.github.ccxt.exchanges.${capParent}` ;
-    const javaPackage = isPrediction ? 'io.github.ccxt.api.prediction' : 'io.github.ccxt.api';
-    const namespace = `package ${javaPackage};\n${parentImport};`;
-    const constructor = [
-        `${IDEN}public ${capitalize(exchange.id)}Api () {`,
-        `${IDEN}${IDEN}super();`,
-        `${IDEN}}`,
-        '',
-        `${IDEN}public ${capitalize(exchange.id)}Api (Object options) {`,
-        `${IDEN}${IDEN}super(options);`,
-        `${IDEN}}`,
-    ].join('\n');
-    const header = `public class ${capitalize(exchange.id)}Api extends ${capParent}\n{\n`;
-    storedJavaMethods[exchange.id] = [ getPreamble(), namespace, '', header, constructor, ''];
-}
-
-//-------------------------------------------------------------------------
 
 function populateImplicitMethods(exchanges: string[]) {
     const container = isPrediction ? (ccxt as any).prediction : ccxt;
@@ -1311,24 +696,11 @@ function populateImplicitMethods(exchanges: string[]) {
         }
         const parent = Object.getPrototypeOf (Object.getPrototypeOf(instance)).constructor.name
         createTypescriptHeader(instance, parent);
-        createPhpHeader(instance, parent);
-        createCSharpHeader(instance, parent);
-        createPyHeader(instance, parent);
-        createGoHeader(instance, parent);
-        createJavaHeader(instance, parent);
+        storedParents[instance.id] = parent;
         createRustHeader(instance, parent);
 
         storedCamelCaseMethods[exchange] = []
-        storedCamelCaseMethods[exchange] = []
-        storedUnderscoreMethods[exchange] = []
         storedContext[exchange] = []
-        // the endpoints this class's own api tree declares, with the tree data the
-        // Go emitter bakes (see goEndpointBody); pro-only WS endpoints are absent
-        // and keep the dispatch
-        storedResolvableNames[exchange] = new Map<string, Dict> ()
-        if (instance.api) {
-            generateImplicitMethodNames (exchange, instance.api, [], storedResolvableNames[exchange])
-        }
         // The api tree this instance exposes is the deep merge of describe()
         // along its prototype chain, so the declared shapes are merged the same
         // way — over the same files, in the same order — read from the
@@ -1358,8 +730,8 @@ async function generateImplicitAPIs (exchanges: string[], shouldGenerateAll: boo
     log.bright.cyan ('Exporting TypeScript implicit api methods', subdir ? ('(' + subdir + ')') : '')
     populateImplicitMethods(exchanges); // common step for all languages
 
-    // typed ports (go/cs/java/rust) check their stubs against the TS abstract: emit it with them
-    const typedPort = langKeys['--go'] || langKeys['--csharp'] || langKeys['--java'] || langKeys['--rust'];
+    // Rust checks its stubs against the TypeScript abstract.
+    const typedPort = langKeys['--rust'];
     if (shouldGenerateAll || langKeys['--ts'] || typedPort) {
         createImplicitMethodsTs ()
         await editFiles (TS_PATH + subdir, storedTypeScriptMethods, '.ts');
@@ -1368,58 +740,6 @@ async function generateImplicitAPIs (exchanges: string[], shouldGenerateAll: boo
 
     }
 
-    if (shouldGenerateAll || langKeys['--python']) {
-        createImplicitMethodsPython ()
-        await editFiles (PY_PATH + subdir, storedPyMethods, '.py');
-        log.bright.cyan ('Python implicit api methods completed!')
-
-    }
-
-    if (shouldGenerateAll || langKeys['--php']) {
-        createImplicitMethodsPhp ()
-        await editFiles (PHP_PATH + subdir, storedPhpMethods, '.php');
-        log.bright.cyan ('PHP sync implicit api methods completed!')
-        // prediction is async-only and flattened — its single abstract (php/abstract/prediction/)
-        // already extends \ccxt\prediction\PredictionExchange, so skip the async-abstract derivation
-        if (!isPrediction) {
-            // one more time for the async php
-            Object.values (storedPhpMethods).forEach (x => {
-                x[0] = x[0].replace (/ccxt\\abstract/, 'ccxt\\async\\abstract');
-                x[2] = x[2].replace (/ccxt\\/, 'ccxt\\async\\')
-                // async Exchange::request() returns a Promise of the body, not
-                // the body. PHP has no runtime generics, so the native return
-                // is bare PromiseInterface (same as transpiled unified methods);
-                // the shape lives in @return PromiseInterface<array|list|…>
-                // for Psalm/PHPStan — parallel to TS Promise<Dict|List>.
-                for (let i = 3; i < x.length; i++) {
-                    x[i] = x[i].replace (/^(\s*) \* @return (.+)$/m, '$1 * @return \\React\\Promise\\PromiseInterface<$2>')
-                    // methods with no prior native type still get the Promise return
-                    x[i] = x[i].replace (/(public function \w+\(\$params = array\(\)) \{/g, '$1: \\React\\Promise\\PromiseInterface {')
-                }
-            })
-            await editFiles (ASYNC_PHP_PATH + subdir, storedPhpMethods, '.php');
-            log.bright.cyan ('PHP async implicit api methods completed!')
-        }
-    }
-
-    if (shouldGenerateAll || langKeys['--csharp']) {
-        createImplicitMethodsCSharp()
-        await editAPIFilesCSharp(subdir);
-        log.bright.cyan ('C# implicit api methods completed!')
-    }
-
-
-    if (shouldGenerateAll || langKeys['--go']) {
-        createImplicitMethodsGo()
-        await editAPIFilesGo(subdir)
-        log.bright.cyan ('GO implicit api methods completed!')
-    }
-
-    if (shouldGenerateAll || langKeys['--java']) {
-        createImplicitMethodsJava()
-        await editAPIFilesJava(subdir)
-        log.bright.cyan ('Java implicit api methods completed!')
-    }
 }
 
 async function main() {

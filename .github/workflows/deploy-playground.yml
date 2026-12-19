@@ -6,7 +6,7 @@ run-name: ${{ github.event.head_commit.message || github.event.pull_request.titl
 # docs.ccxt.com. Mirrors the Fumadocs flow: build image -> push to GHCR ->
 # box pulls + canary smoke test -> promote (no downtime, auto-abort on failure).
 #
-# Reuses the same DOCS_DEPLOY_* secrets and box as docs-fumadocs.yml.
+# Uses the DOCS_DEPLOY_* secrets for the deployment host.
 # One-time box setup (root): put the OpenRouter key in /root/ccxt-playground.env
 #   OPENROUTER_API_KEY=sk-or-...
 # and add an nginx `location /playground { proxy_pass http://172.31.0.10:3000; }`

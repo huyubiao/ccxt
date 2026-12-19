@@ -1,6 +1,6 @@
 import commonjs from "@rollup/plugin-commonjs";
 import json from "@rollup/plugin-json";
-import execute from 'rollup-plugin-execute';
+import { writeFileSync } from 'node:fs';
 import nodeResolve from '@rollup/plugin-node-resolve'
 
 export default [
@@ -31,8 +31,14 @@ export default [
         transformMixedEsModules: true,
         dynamicRequireTargets: ["**/js/src/static_dependencies/**/*.cjs"],
       }),
-      execute("echo '{ \"type\": \"commonjs\" }' > ./dist/cjs/package.json"), // this is needed to make node treat files inside dist/cjs as CJS modules
-      execute("echo 'import * as ccxt from \"./js/ccxt.js\";\\nexport = ccxt;' > ./index.d.cts") // CJS type declarations for node16/nodenext moduleResolution
+      {
+        name: 'commonjs-entry',
+        writeBundle() {
+          writeFileSync('dist/cjs/package.json', '{ "type": "commonjs" }\n');
+          writeFileSync('dist/ccxt.cjs', "module.exports = require('./cjs/ccxt.js').default;\n");
+          writeFileSync('index.d.cts', 'import * as ccxt from "./js/ccxt.js";\nexport = ccxt;\n');
+        },
+      },
     ],
     onwarn: ( warning, next ) => {
       if ( warning.message.indexOf('is implicitly using "default" export mode') > -1 ) return;

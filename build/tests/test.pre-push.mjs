@@ -26,11 +26,11 @@ function runHook(change, lintExit = 0) {
         const log = path.join(root, 'calls.jsonl');
         fs.mkdirSync(bin);
         for (const command of ['eslint', 'npm']) {
-            fs.writeFileSync(path.join(bin, command), `#!${process.execPath}\n` +
+            fs.writeFileSync(path.join(bin, command), `#!/usr/bin/env node\n` +
                 `require('node:fs').appendFileSync(process.env.HOOK_TEST_LOG, JSON.stringify([${JSON.stringify(command)}, ...process.argv.slice(2)]) + '\\n');\n` +
                 `process.exit(${command === 'eslint' ? lintExit : 0});\n`, { mode: 0o755 });
         }
-        const result = spawnSync('bash', [hook], { cwd: root, encoding: 'utf8', env: { ...env, PATH: bin + path.delimiter + env.PATH, HOOK_TEST_LOG: log } });
+        const result = spawnSync('bash', [hook], { cwd: root, encoding: 'utf8', env: { ...env, PATH: bin + path.delimiter + process.env.PATH, HOOK_TEST_LOG: log } });
         assert.ifError(result.error);
         const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [];
         return { status: result.status, calls };
@@ -39,25 +39,23 @@ function runHook(change, lintExit = 0) {
     }
 }
 
-const otherChecks = [['npm', 'run', 'check-python-style'], ['npm', 'run', 'check-php-syntax']];
-
 test('no changes: no checks run', () => {
     assert.deepEqual(runHook(() => {}), { status: 0, calls: [] });
 });
 
-test('deleted TS: skip ESLint but retain Python and PHP checks', () => {
+test('deleted TS: skip ESLint', () => {
     const result = runHook(root => fs.unlinkSync(path.join(root, 'ts/src/example.ts')));
-    assert.deepEqual(result, { status: 0, calls: otherChecks });
+    assert.deepEqual(result, { status: 0, calls: [] });
 });
 
 test('renamed TS with spaces: lint only the destination as one argument', () => {
     const result = runHook((root, git) => git('mv', 'ts/src/example.ts', 'ts/src/renamed example.ts'));
-    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/renamed example.ts'], ...otherChecks] });
+    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/renamed example.ts']] });
 });
 
 test('modified TS remains linted', () => {
     const result = runHook(root => fs.appendFileSync(path.join(root, 'ts/src/example.ts'), '// changed\n'));
-    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/example.ts'], ...otherChecks] });
+    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/example.ts']] });
 });
 
 test('added TS remains linted', () => {
@@ -65,7 +63,7 @@ test('added TS remains linted', () => {
         fs.writeFileSync(path.join(root, 'ts/src/added.ts'), 'export const added = 1;\n');
         git('add', 'ts/src/added.ts');
     });
-    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/added.ts'], ...otherChecks] });
+    assert.deepEqual(result, { status: 0, calls: [['eslint', 'ts/src/added.ts']] });
 });
 
 test('ESLint failure still blocks the push', () => {

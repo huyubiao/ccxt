@@ -13,17 +13,15 @@ log.noLocate();
 async function cleanupOldTags () {
 
     const tags = execSync ('git tag').toString ().split ('\n').filter (s => s).filter (t => {
-        // version tags only - plain releases (4.5.70) and go module tags (go/v4.5.70);
-        // anything else is not ours to prune and must not crash the release pipeline
-        const isVersionTag = /^(go\/)?v?\d+\.\d+\.\d+$/.test (t)
+        // Only manage plain releases. Leave existing module tags alone.
+        const isVersionTag = /^v?\d+\.\d+\.\d+$/.test (t)
         if (!isVersionTag) {
             log.yellow ('Skipping non-version tag', t)
         }
         return isVersionTag
     }).map (t => {
 
-        // go module tags prune on the same schedule as the release they duplicate
-        const [major, minor, patch] = t.replace (/^go\//, '').replace ('v', '').split ('.').map (Number)
+        const [major, minor, patch] = t.replace ('v', '').split ('.').map (Number)
 
         assert (major < 100)
         assert (minor < 100)

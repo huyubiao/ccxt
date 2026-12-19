@@ -892,7 +892,7 @@ installs the nightly-restart cron automatically.
 `npm --prefix frontend run setup-runtimes` provisions isolated, pinned CCXT installs:
 
 - **TypeScript** uses the playground's own `node_modules/ccxt` (run natively by Node — nothing extra).
-- **Python** → `runtime/python/.venv` (`pip install ccxt`)
+- **Python** (system python3 with ccxt also works) → `runtime/python/.venv` (`pip install ccxt`)
 - **PHP** → `runtime/php/vendor` (`composer require ccxt/ccxt`)
 - **Go** → `runtime/go` module (`go get github.com/ccxt/ccxt/go/v4`) with its build
   cache **pre-warmed** (cold build of ccxt is ~45s; warm runs ~2s). Needs Go 1.24+.
@@ -903,11 +903,6 @@ installs the nightly-restart cron automatically.
   precompiled `Playground` proxy helper in `runtime/java/classes`. Needs JDK 21+
   and Maven at provision time (Docker resolves the jars in a throwaway build
   stage, so Maven never ships in the image).
-
-Python and PHP fall back to the surrounding monorepo's CCXT (`../../../python` via
-`PYTHONPATH`, `../../../ccxt.php`) if not provisioned. Go, C# and Java show a "run
-setup-runtimes" message until provisioned (no fallback — they need the warm
-cache/restore/resolved jars to be fast).
 
 ## Sandboxing & safety
 

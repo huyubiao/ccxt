@@ -72,39 +72,6 @@ function getIncludedExchangeIds (pathToDirectory) {
 }
 
 // ----------------------------------------------------------------------------
-
-// maps a cli flag to the language whose files should be updated
-const languageFlags: { [flag: string]: string } = {
-    '--js': 'ts',
-    '--ts': 'ts',
-    '--py': 'python',
-    '--python': 'python',
-    '--cs': 'csharp',
-    '--csharp': 'csharp',
-    '--go': 'go',
-    '--php': 'php',
-    '--java': 'java',
-}
-
-// returns the list of languages selected via cli flags; an empty list means "all languages"
-function getSelectedLanguages () {
-    const selected = process.argv.slice (2)
-        .map (arg => languageFlags[arg.toLowerCase ()])
-        .filter (lang => lang !== undefined)
-    // de-duplicate while preserving order
-    return selected.filter ((lang, index) => selected.indexOf (lang) === index)
-}
-
-// derives the target language of a replacement from the file it writes to
-function languageForFile (file: string) {
-    if (file.endsWith ('.py')) return 'python'
-    if (file.endsWith ('.php')) return 'php'
-    if (file.endsWith ('.cs')) return 'csharp'
-    if (file.endsWith ('.go')) return 'go'
-    if (file.endsWith ('.java')) return 'java'
-    return 'ts' // ts/js: ./ts/ccxt.ts and any other .ts source
-}
-
 // ----------------------------------------------------------------------------
 
 function exportExchanges (replacements) {
@@ -771,15 +738,7 @@ async function exportEverything () {
     // prediction WS methods now live in the REST prediction classes (no separate prediction/pro)
     const predictionWsIds: string[] = []
 
-    // when one or more language flags are passed we only update that language's files;
-    // an empty selection means update every language (the default behaviour)
-    const selectedLanguages = getSelectedLanguages ()
-    const languageSelected = selectedLanguages.length > 0
-    const shouldUpdateLanguage = (lang: string) => (!languageSelected || selectedLanguages.includes (lang))
-
-    if (shouldUpdateLanguage ('ts')) {
-        generateErrorsTs();
-    }
+    generateErrorsTs();
     const errorHierarchy = getErrorHierarchy()
     const flat = flatten (errorHierarchy);
     const errorsExports = [...flat];
@@ -833,126 +792,14 @@ async function exportEverything () {
             regex:  /(?:const|var)\s+prediction\s+\=\s+\{[^\}]+\}/,
             replacement: "const prediction = {\n" + predictionIds.map (id => ("    '" + id + "':").padEnd (30) + id + "Prediction,") .join ("\n") + "\n}",
         },
-        {
-            file: './python/ccxt/__init__.py',
-            regex: /exchanges \= \[[^\]]+\]/,
-            replacement: "exchanges = [\n" + "    '" + ids.join ("',\n    '") + "'," + "\n]",
-        },
-        {
-            file: './python/ccxt/__init__.py',
-            regex: /(?:from ccxt\.[^\.]+ import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]exchanges/,
-            replacement: ids.map (id => ('from ccxt.' + id + ' import ' + id).padEnd (70) + '# noqa: F401').join ("\n") + "\n\nexchanges",
-        },
-        {
-            file: './python/ccxt/__init__.py',
-            regex: /(?:from ccxt\.base\.errors import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]/,
-            replacement: flat.map (error => ('from ccxt.base.errors' + ' import ' + error).padEnd (70) + '# noqa: F401').join ("\n") + "\n\n",
-        },
-        {
-            file: './python/ccxt/async_support/__init__.py',
-            regex: /(?:from ccxt\.base\.errors import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]/,
-            replacement: flat.map (error => ('from ccxt.base.errors' + ' import ' + error).padEnd (70) + '# noqa: F401').join ("\n") + "\n\n",
-        },
-        {
-            file: './python/ccxt/async_support/__init__.py',
-            regex: /(?:from ccxt\.async_support\.[^\.]+ import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]exchanges/,
-            replacement: ids.map (id => ('from ccxt.async_support.' + id + ' import ' + id).padEnd (80) + '# noqa: F401').join ("\n") + "\n\nexchanges",
-        },
-        {
-            file: './python/ccxt/async_support/__init__.py',
-            regex: /exchanges \= \[[^\]]+\]/,
-            replacement: "exchanges = [\n" + "    '" + ids.join ("',\n    '") + "'," + "\n]",
-        },
-        {
-            file: './php/Exchange.php',
-            regex: /public static \$exchanges \= array\s*\([^\)]+\)/,
-            replacement: "public static $exchanges = array(\n        '" + ids.join ("',\n        '") + "',\n    )",
-        },
-        {
-            file: './php/pro/Exchange.php',
-            regex: /Exchange::\$exchanges \= array\s*\([^\)]+\)/,
-            replacement: "Exchange::$exchanges = array(\n    '" + wsIds.join ("',\n    '") + "',\n)",
-        },
-        {
-            file: './python/ccxt/pro/__init__.py',
-            regex: /(# DO_NOT_REMOVE__ERROR_IMPORTS_START)[\s\S]*?(# DO_NOT_REMOVE__ERROR_IMPORTS_END\n)[\n]/s,
-            replacement: '$1\n' +flat.map (error => ('from ccxt.base.errors' + ' import ' + error).padEnd (70) + '# noqa: F401').join ("\n") + "\n$2\n",
-        },
-        {
-            file: './python/ccxt/pro/__init__.py',
-            regex: /(?:from ccxt\.pro\.[^\.]+ import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]exchanges/,
-            replacement: wsIds.map (id => ('from ccxt.pro.' + id + ' import ' + id).padEnd (74) + '# noqa: F401').join ("\n") + "\n\nexchanges",
-        },
-        {
-            file: './python/ccxt/pro/__init__.py',
-            regex: /exchanges \= \[[^\]]+\]/,
-            replacement: "exchanges = [\n" + "    '" + wsIds.join ("',\n    '") + "'," + "\n]",
-        },
-        {
-            file: './python/ccxt/prediction/__init__.py',
-            regex: /(# DO_NOT_REMOVE__ERROR_IMPORTS_START)[\s\S]*?(# DO_NOT_REMOVE__ERROR_IMPORTS_END\n)[\n]/s,
-            replacement: '$1\n' + flat.map (error => ('from ccxt.base.errors' + ' import ' + error).padEnd (70) + '# noqa: F401').join ("\n") + "\n$2\n",
-        },
-        {
-            file: './python/ccxt/prediction/__init__.py',
-            regex: /(?:from ccxt\.prediction\.[^\.]+ import [^\s]+\s+\# noqa\: F401[\r]?[\n])+[\r]?[\n]exchanges/,
-            replacement: predictionIds.map (id => ('from ccxt.prediction.' + id + ' import ' + id).padEnd (80) + '# noqa: F401').join ("\n") + "\n\nexchanges",
-        },
-        {
-            file: './python/ccxt/prediction/__init__.py',
-            regex: /exchanges \= \[[^\]]+\]/,
-            replacement: "exchanges = [\n" + "    '" + predictionIds.join ("',\n    '") + "'," + "\n]",
-        },
-        {
-            file: './cs/ccxt/base/Exchange.MetaData.cs',
-            regex: /public static List<string> exchanges =.+$/gm,
-            replacement: `public static List<string> exchanges = new List<string> { ${ids.map(i=>`"${i}"`).join(', ')} };`,
-        },
-        {
-            file: './go/v4/exchange_metadata.go',
-            regex: /var Exchanges \[\]string = \[\]string\{\s+?.+$/gm,
-            replacement: `var Exchanges []string = []string{ ${ids.map(i=>`"${i}"`).join(', ')} }`,
-        },
-        {
-            file: './go/v4/pro/exchange_metadata.go',
-            regex: /var Exchanges \[\]string = \[\]string\{\s+?.+$/gm,
-            replacement: `var Exchanges []string = []string{ ${wsIds.map(i=>`"${i}"`).join(', ')} }`,
-        },
-        {
-            file: './go/v4/prediction/exchange_metadata.go',
-            regex: /var Exchanges \[\]string = \[\]string\{\s+?.+$/gm,
-            replacement: `var Exchanges []string = []string{ ${predictionIds.map(i=>`"${i}"`).join(', ')} }`,
-        },
-        {
-            file: './java/lib/src/main/java/io/github/ccxt/MetaData.java',
-            regex: /public static final List<String> Exchanges = new java.util.ArrayList<String>\(java.util.Arrays.asList\(.+/,
-            replacement: `public static final List<String> Exchanges = new java.util.ArrayList<String>(java.util.Arrays.asList(${ids.map(i=>`"${i}"`).join(', ')}));`,
-        },
-        {
-            file: './java/lib/src/main/java/io/github/ccxt/MetaData.java',
-            regex: /public static final List<String> ProExchanges = new java.util.ArrayList<String>\(java.util.Arrays.asList\(.+/,
-            replacement: `public static final List<String> ProExchanges = new java.util.ArrayList<String>(java.util.Arrays.asList(${wsIds.map(i=>`"${i}"`).join(', ')}));`,
-        }
     ]
 
-    // keep only the replacements that target the selected language(s)
-    const selectedReplacements = languageSelected
-        ? replacements.filter (({ file }) => selectedLanguages.includes (languageForFile (file)))
-        : replacements
 
-    exportExchanges (selectedReplacements)
-
-    // exchanges.json is always (re)generated, even on language-scoped runs — including the
-    // prediction ids: language-scoped runs return early below and never reach the second
-    // (full) export, and the per-language prediction transpile CI steps read these ids
+    exportExchanges (replacements)
     exportExchangeIdsToExchangesJson (ids, wsIds, predictionIds, predictionWsIds)
 
-    // the js/ts build owns the docs/wiki/tables generation, so only skip it for
-    // language-scoped runs that do NOT include js/ts
-    if (languageSelected && !selectedLanguages.includes ('ts')) {
-        // language-scoped run: only the exchange-registration files + exchanges.json were
-        // updated, skip the language-agnostic docs/wiki generation
-        unlimitedLog.bright.green ('Exported registrations for: ' + selectedLanguages.join (', '))
+    // A private checkout has no documentation site or wiki to regenerate.
+    if (!fs.existsSync ('wiki')) {
         return
     }
 
