@@ -229,6 +229,10 @@ impl Trader {
             let Some((index, batch)) = update.batch_order(&trade) else {
                 continue;
             };
+            // A late replay for a retired stop must not cancel its live successor.
+            if matches!(update.change, Change::StopTriggered) && trade.orders[index].status != "placed" {
+                return Ok(());
+            }
             if update.record(&mut trade.orders[index]) {
                 self.save(&trade)?;
             } else if matches!(update.change, Change::ProfitFilled(_)) {
@@ -237,14 +241,10 @@ impl Trader {
             let mut core = exchange.lock().await;
             return match update.change {
                 Change::StopTriggered => {
-                    if trade.orders[index].spike_trend_stop {
-                        Ok(())
-                    } else {
-                        self.cancel_spike_profit(&mut core, &mut trade, batch).await
-                    }
+                    self.on_spike_stop_trigger(&mut core, &mut trade, index).await
                 }
                 Change::ProfitFilled(_) => {
-                    self.sync_spike_exits(&mut core, &mut trade, Some(batch))
+                    self.setup_spike_exits(&mut core, &mut trade, Some(batch))
                         .await
                 }
             };
@@ -354,10 +354,130 @@ mod tests {
     #[tokio::test]
     async fn exchange_updates_replace_the_filled_batch_stop_and_cancel_the_triggered_batch_profit()
     {
+        replay_profit_fill(Replacement::Accepted).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_resize_keeps_the_old_stop_until_the_next_successful_attempt() {
+        replay_profit_fill(Replacement::Rejected).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_initial_stop_still_closes_only_strategy_quantity() {
+        replay_profit_fill(Replacement::NoProtection).await;
+    }
+
+    #[tokio::test]
+    async fn uncertain_resize_waits_for_client_id_confirmation_before_canceling() {
+        replay_profit_fill(Replacement::Uncertain).await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_ack_cannot_authorize_canceling_the_original_stop() {
+        replay_profit_fill(Replacement::Mismatched).await;
+    }
+
+    #[tokio::test]
+    async fn failed_cancel_retries_only_the_old_stop_after_reload() {
+        replay_profit_fill(Replacement::CancelFailed).await;
+    }
+
+    #[tokio::test]
+    async fn new_stop_trigger_cancels_only_its_overlapping_stop_and_ladder_profit() {
+        replay_profit_fill(Replacement::NewTriggered).await;
+    }
+
+    #[tokio::test]
+    async fn old_stop_triggering_during_cancel_removes_only_its_replacement_and_profit() {
+        replay_profit_fill(Replacement::Triggered).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Replacement {
+        Accepted,
+        Rejected,
+        NoProtection,
+        Uncertain,
+        Mismatched,
+        CancelFailed,
+        NewTriggered,
+        Triggered,
+    }
+
+    async fn exit_test_trader(url: &str) -> (Trader, Uuid) {
         use super::super::{AccountConfig, ExchangeValue, Settings};
         use crate::{binance::Binance, store::Store};
-        use axum::{extract::Request, http::Method, Json, Router};
         use ccxt_pro::exchange_generated::ExchangeBase;
+
+        let config: AccountConfig =
+            serde_json::from_value(json!({"mode":"demo","apiKey":"test","secret":"test"})).unwrap();
+        let trader = Trader::new(
+            Settings::from_account(&config),
+            Arc::new(Store::open_memory().unwrap()),
+            Arc::new(Binance::new()),
+        );
+        let revision = {
+            let account = trader.account.read().await;
+            let mut core = account.exchange.as_ref().unwrap().lock().await;
+            core.core.urls =
+                ExchangeValue::from_json(&json!({"api":{"fapiPrivate":url,"fapiPrivateV3":url,"fapiPublic":url}}));
+            ExchangeBase::set_markets(
+                &mut core.core,
+                ExchangeValue::from_json(&json!([{
+                    "id":"BTCUSDT","symbol":"BTC/USDT:USDT","base":"BTC","quote":"USDT","settle":"USDT",
+                    "type":"swap","swap":true,"linear":true,"contract":true,
+                    "precision":{"price":0.01,"amount":0.1},"info":{"orderTypes":["STOP_MARKET","MARKET"]}
+                }])),
+                &[],
+            );
+            account.revision
+        };
+        (trader, revision)
+    }
+
+    #[tokio::test]
+    async fn close_retry_waits_for_execution_and_leaves_unrelated_contracts_alone() {
+        use super::super::{order_record, Execution};
+        use axum::{extract::Request, Json, Router};
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let log = log.clone();
+            async move {
+                let path = request.uri().path();
+                log.lock().unwrap().push(format!("{} {path}", request.method()));
+                Json(match path {
+                    "/time" => json!({"serverTime":crate::clock::system_time_ms()}),
+                    "/positionRisk" => json!([{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"2"}]),
+                    _ => panic!("unexpected request: {path}"),
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (trader, _) = exit_test_trader(&url).await;
+        let mut trade = two_batches();
+        trade.orders.retain(|order| order.kind == "entry");
+        let exit = order_record("exit", "sell", 20.0, None, &json!({"id":"901"}), "filled");
+        trade.orders.push(exit);
+        trade.status = "closing".into();
+        trader.save(&trade).unwrap();
+        assert!(trader.close(&trade.id).await.is_err());
+        assert_eq!(trader.load(&trade.id).unwrap().status, "closing");
+
+        // The existing execution refresher supplies the missing fill.
+        trade.orders.last_mut().unwrap().execution = Some(Execution { filled: 20.0, quote: 2000.0 });
+        trader.save(&trade).unwrap();
+        assert_eq!(trader.close(&trade.id).await.unwrap()["status"], "closed");
+        // The signed client samples the clock three times on first use.
+        assert_eq!(*calls.lock().unwrap(), ["GET /time", "GET /time", "GET /time", "GET /positionRisk"]);
+        server.abort();
+    }
+
+    async fn replay_profit_fill(scenario: Replacement) {
+        use axum::{extract::Request, http::Method, Json, Router};
 
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
@@ -372,22 +492,97 @@ mod tests {
                     (Method::GET, "/time") => json!({"serverTime":crate::clock::system_time_ms()}),
                     (Method::GET, "/premiumIndex") => json!({"markPrice":"108"}),
                     (Method::DELETE, "/algoOrder") => {
-                        assert!(uri.query().unwrap_or_default().contains("algoId=231") || body.contains("algoId=231"));
-                        log.lock().unwrap().push("cancel stop 231");
-                        json!({"code":"200"})
+                        let params = uri.query().unwrap_or(body);
+                        let mut log = log.lock().unwrap();
+                        if params.contains("algoId=231") {
+                            let retry = log.contains(&"cancel stop 231");
+                            log.push("cancel stop 231");
+                            if !retry && matches!(scenario,
+                                Replacement::CancelFailed | Replacement::Triggered | Replacement::NewTriggered
+                            ) {
+                                json!({"code":"409"})
+                            } else {
+                                json!({"code":"200"})
+                            }
+                        } else if params.contains("algoId=233") {
+                            log.push("cancel stop 233");
+                            json!({"code":"200"})
+                        } else {
+                            assert!(params.contains("algoId=232"));
+                            log.push("cancel stop 232");
+                            json!({"code":"200"})
+                        }
+                    }
+                    (Method::GET, "/algoOrder") => {
+                        let params = uri.query().unwrap_or(body);
+                        let mut log = log.lock().unwrap();
+                        if matches!(scenario, Replacement::Uncertain | Replacement::Mismatched) {
+                            assert!(params.contains("clientAlgoId=pg-"));
+                            let retry = log.contains(&"verify new");
+                            log.push("verify new");
+                            if retry {
+                                json!({"algoId":233,"algoStatus":"NEW","symbol":"BTCUSDT","side":"SELL",
+                                    "positionSide":"LONG","quantity":"7","triggerPrice":"98"})
+                            } else if scenario == Replacement::Mismatched {
+                                json!({"algoId":231,"algoStatus":"NEW","symbol":"BTCUSDT","side":"SELL",
+                                    "positionSide":"LONG","quantity":"10","triggerPrice":"98"})
+                            } else {
+                                json!({"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG"})
+                            }
+                        } else {
+                            assert!(params.contains("algoId=231"));
+                            log.push("verify old");
+                            let status = if scenario == Replacement::Triggered { "TRIGGERING" } else { "NEW" };
+                            json!({"algoId":231,"algoStatus":status,"symbol":"BTCUSDT","side":"SELL",
+                                "positionSide":"LONG","quantity":"10","triggerPrice":"98"})
+                        }
                     }
                     (Method::POST, "/algoOrder") => {
                         assert!(body.split('&').any(|field| field == "quantity=7"));
                         assert!(body.split('&').any(|field| field == "triggerPrice=98"));
-                        log.lock().unwrap().push("place stop for 7");
-                        json!({"algoId":233,"algoStatus":"NEW","symbol":"BTCUSDT","side":"SELL",
-                            "positionSide":"LONG","orderType":"STOP_MARKET","quantity":"7","triggerPrice":"98"})
+                        let mut log = log.lock().unwrap();
+                        log.push("place stop for 7");
+                        let attempt = log.iter().filter(|&&action| action == "place stop for 7").count();
+                        if scenario == Replacement::Uncertain {
+                            json!({"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG"})
+                        } else if scenario == Replacement::Mismatched {
+                            json!({"algoId":231,"algoStatus":"NEW","symbol":"BTCUSDT","side":"SELL",
+                                "positionSide":"LONG","quantity":"10","triggerPrice":"98"})
+                        } else {
+                            let rejected = scenario == Replacement::NoProtection
+                                || (scenario == Replacement::Rejected && attempt == 1);
+                            let status = if rejected { "REJECTED" } else { "NEW" };
+                            json!({"algoId":232 + attempt,"algoStatus":status,"symbol":"BTCUSDT","side":"SELL",
+                                "positionSide":"LONG","orderType":"STOP_MARKET","quantity":"7","triggerPrice":"98"})
+                        }
                     }
                     (Method::DELETE, "/order") => {
-                        assert!(uri.query().unwrap_or_default().contains("orderId=642") || body.contains("orderId=642"));
-                        log.lock().unwrap().push("cancel limit 642");
-                        json!({"orderId":642,"status":"CANCELED","symbol":"BTCUSDT","side":"SELL",
-                            "positionSide":"LONG","executedQty":"0"})
+                        let params = uri.query().unwrap_or(body);
+                        if params.contains("orderId=641") {
+                            log.lock().unwrap().push("cancel limit 641");
+                            json!({"orderId":641,"status":"FILLED","symbol":"BTCUSDT","side":"SELL",
+                                "positionSide":"LONG","executedQty":"3","cumQuote":"324"})
+                        } else {
+                            assert!(params.contains("orderId=642"));
+                            log.lock().unwrap().push("cancel limit 642");
+                            json!({"orderId":642,"status":"CANCELED","symbol":"BTCUSDT","side":"SELL",
+                                "positionSide":"LONG","executedQty":"0"})
+                        }
+                    }
+                    (Method::GET, "/positionRisk") => {
+                        let mut log = log.lock().unwrap();
+                        // 20 bought - 3 taken as profit, plus 2 unrelated contracts.
+                        let qty = if log.contains(&"market sell 17") { "2" } else { "19" };
+                        log.push("read position");
+                        json!([{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":qty}])
+                    }
+                    (Method::POST, "/order") => {
+                        for field in ["type=MARKET", "positionSide=LONG", "side=SELL", "quantity=17"] {
+                            assert!(body.split('&').any(|part| part == field), "missing {field}");
+                        }
+                        log.lock().unwrap().push("market sell 17");
+                        json!({"orderId":701,"status":"FILLED","symbol":"BTCUSDT","side":"SELL",
+                            "positionSide":"LONG","type":"MARKET","executedQty":"17","cumQuote":"1836"})
                     }
                     (method, path) => panic!("unexpected exchange request: {method} {path}"),
                 };
@@ -397,31 +592,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let config: AccountConfig =
-            serde_json::from_value(json!({"mode":"demo","apiKey":"test","secret":"test"})).unwrap();
-        let trader = Trader::new(
-            Settings::from_account(&config),
-            Arc::new(Store::open_memory().unwrap()),
-            Arc::new(Binance::new()),
-        );
-        let revision = {
-            let account = trader.account.read().await;
-            let mut core = account.exchange.as_ref().unwrap().lock().await;
-            core.core.urls =
-                ExchangeValue::from_json(&json!({"api":{"fapiPrivate":url,"fapiPublic":url}}));
-            ExchangeBase::set_markets(
-                &mut core.core,
-                ExchangeValue::from_json(&json!([{
-                    "id":"BTCUSDT","symbol":"BTC/USDT:USDT","base":"BTC","quote":"USDT","settle":"USDT",
-                    "type":"swap","swap":true,"linear":true,"contract":true,
-                    "precision":{"price":0.01,"amount":0.1},"info":{"orderTypes":["STOP_MARKET"]}
-                }])),
-                &[],
-            );
-            account.revision
-        };
+        let (trader, revision) = exit_test_trader(&url).await;
         let mut trade = two_batches();
         trade.deadline = Some(1000 + 30 * 60 * 1000);
+        if scenario == Replacement::NoProtection {
+            trade.orders[1].status = "canceled".into();
+        }
         trader.save(&trade).unwrap();
         // Neither a slow entry nor a full entry pool may stall another symbol's stops.
         let _sol = trader.entry_access("SOLUSDT", revision).await.unwrap();
@@ -431,11 +607,90 @@ mod tests {
             json!({"e":"ALGO_UPDATE","o":{"o":"STOP_MARKET","X":"TRIGGERING","aid":232,"s":"BTCUSDT","S":"SELL","ps":"LONG"}}),
         ] {
             let apply = trader.apply_spike_exit_update(revision, ExitUpdate::parse(&update).unwrap());
-            timeout(Duration::from_secs(2), apply).await.expect("exit blocked by entries").unwrap();
+            let result = timeout(Duration::from_secs(3), apply).await.expect("exit blocked by entries");
+            if scenario == Replacement::NoProtection {
+                assert!(result.is_err());
+                let trade = trader.load("round").unwrap();
+                assert_eq!(trade.status, "closed");
+                assert_eq!(trade.exit_reason.as_deref(), Some("分批止损无法确认，市价平仓"));
+                assert_eq!(*requests.lock().unwrap(), [
+                    "place stop for 7",
+                    "cancel stop 232", "cancel limit 641", "cancel limit 642",
+                    "read position", "market sell 17", "read position",
+                ]);
+                server.abort();
+                return;
+            }
+            result.unwrap();
+            if scenario == Replacement::NewTriggered {
+                let mut trade = trader.load("round").unwrap();
+                let mut trend = trade.orders[1].clone();
+                trend.spike_trend_stop = true;
+                trend.exchange_id = Some("234".into());
+                trade.orders.push(trend);
+                trader.save(&trade).unwrap();
+                let event = json!({"e":"ALGO_UPDATE","o":{"o":"STOP_MARKET","X":"TRIGGERING",
+                    "aid":233,"s":"BTCUSDT","S":"SELL","ps":"LONG"}});
+                trader.apply_spike_exit_update(revision, ExitUpdate::parse(&event).unwrap()).await.unwrap();
+                let trade = trader.load("round").unwrap();
+                assert_eq!(trade.orders[1].status, "canceled");
+                assert_eq!(trade.orders[3].status, "placed");
+                assert!(trade.orders[6].spike_stop_triggered());
+                assert_eq!(trade.orders[7].status, "placed");
+                assert_eq!(*requests.lock().unwrap(), [
+                    "place stop for 7", "cancel stop 231", "verify old", "cancel stop 231", "cancel limit 641",
+                ]);
+                server.abort();
+                return;
+            }
+            if scenario == Replacement::Triggered {
+                let trade = trader.load("round").unwrap();
+                assert_eq!(trade.status, "open");
+                assert!(trade.orders[1].spike_stop_triggered());
+                assert_eq!(trade.orders[6].status, "canceled");
+                assert_eq!(trade.orders[3].status, "placed");
+                assert_eq!(*requests.lock().unwrap(), [
+                    "place stop for 7", "cancel stop 231", "verify old", "cancel stop 233", "cancel limit 641",
+                ]);
+                server.abort();
+                return;
+            }
+            if scenario != Replacement::Accepted {
+                let mut trade = trader.load("round").unwrap();
+                assert_eq!(trade.status, "open");
+                assert_eq!(trade.orders[1].status, "placed");
+                assert!(trade.error.is_some());
+                assert!(!trade.spike_stops_cover_remaining(), "not eligible for a new entry");
+                let mut expected = vec!["place stop for 7"];
+                match scenario {
+                    Replacement::Rejected => {}
+                    Replacement::Uncertain | Replacement::Mismatched => expected.push("verify new"),
+                    Replacement::CancelFailed => expected.extend(["cancel stop 231", "verify old"]),
+                    _ => unreachable!(),
+                }
+                assert_eq!(*requests.lock().unwrap(), expected);
+                let account = trader.account.read().await;
+                let mut core = account.exchange.as_ref().unwrap().lock().await;
+                trader.setup_spike_exits(&mut core, &mut trade, None).await.unwrap();
+                match scenario {
+                    Replacement::Rejected => expected.push("place stop for 7"),
+                    Replacement::Uncertain | Replacement::Mismatched => expected.push("verify new"),
+                    _ => {}
+                }
+                expected.push("cancel stop 231");
+                assert_eq!(*requests.lock().unwrap(), expected);
+                assert!(trade.spike_stops_cover_remaining());
+                assert!(trade.error.is_none());
+                server.abort();
+                return;
+            }
         }
+        let late = json!({"e":"ALGO_UPDATE","o":{"o":"STOP_MARKET","X":"FINISHED",
+            "aid":231,"s":"BTCUSDT","S":"SELL","ps":"LONG"}});
+        trader.apply_spike_exit_update(revision, ExitUpdate::parse(&late).unwrap()).await.unwrap();
         assert_eq!(
             *requests.lock().unwrap(),
-            ["cancel stop 231", "place stop for 7", "cancel limit 642"]
+            ["place stop for 7", "cancel stop 231", "cancel limit 642"]
         );
         let trade = trader.load("round").unwrap();
         assert_eq!(trade.status, "open");

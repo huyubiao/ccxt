@@ -492,7 +492,7 @@ export default function MarketMonitor({ contracts, coinCount, directoryError }: 
           </form>
           {server && <p id="market-spike-dingtalk-status" role="status">
             异动上涨监控策略的钉钉通知{strategyNotify ? "已开启" : "已关闭"}。
-            {dingTalkConfig === "ready" ? (strategyNotify ? "自动开仓成交和仓位全部平仓后会推送，平仓通知包含盈亏状态。" : "")
+            {dingTalkConfig === "ready" ? (strategyNotify ? "自动开仓、补仓成交和全部平仓后会推送本轮首报评分及异动前长线走势，平仓通知还包含盈亏状态。" : "")
               : dingTalkConfig === "checking" ? dingTalkConfigMessage
                 : `${dingTalkConfigMessage}。请到「钉钉推送」查看。`}
           </p>}

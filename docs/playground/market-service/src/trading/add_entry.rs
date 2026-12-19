@@ -1,4 +1,4 @@
-use ccxt_pro::Value as ExchangeValue;
+use ccxt_pro::{precise, Value as ExchangeValue};
 use serde_json::{json, Value};
 
 use super::{
@@ -14,6 +14,16 @@ use crate::spike_log::SpikeTrace;
 const ADD_ENTRY: &str = "add-entry";
 
 impl Trade {
+    pub(super) fn strategy_remaining(&self) -> f64 {
+        let remaining = expected_position(self);
+        // Subtracting several fractional fills can leave a sub-step residue.
+        if remaining <= self.amount * f64::EPSILON * 8.0 {
+            0.0
+        } else {
+            remaining
+        }
+    }
+
     fn spike_increase_budget(&self, target: f64, max_order: f64) -> f64 {
         let remaining = (self.max_round_notional.unwrap_or(self.notional) - self.notional).max(0.0);
         remaining.min(target).min(max_order)
@@ -26,7 +36,9 @@ impl Trade {
     }
 
     fn record_increase(&mut self, index: usize, execution: Execution) {
-        self.amount += execution.filled;
+        self.amount = precise::string_add(&self.amount.to_string(), &execution.filled.to_string())
+            .and_then(|amount| amount.parse().ok())
+            .unwrap_or(self.amount + execution.filled);
         self.notional += execution.quote;
         self.entry_price = Some(self.notional / self.amount);
         self.verify_increase_protection = true;
@@ -210,13 +222,18 @@ impl Trader {
 }
 
 pub(super) fn expected_position(trade: &Trade) -> f64 {
-    let exited: f64 = trade
+    // Keep decimal fills exact until the final conversion. A binary subtraction
+    // such as 0.3 - 0.1 can otherwise truncate to one step below 0.2 on submit.
+    let fills = trade
         .orders
         .iter()
         .filter(|order| !matches!(order.kind.as_str(), "entry" | ADD_ENTRY))
         .map(super::TradeOrder::filled_amount)
-        .sum();
-    trade.amount - exited
+        .filter(|&qty| qty > 0.0);
+    fills.clone()
+        .try_fold(trade.amount.to_string(), |left, qty| precise::string_sub(&left, &qty.to_string()))
+        .and_then(|qty| qty.parse().ok())
+        .unwrap_or_else(|| trade.amount - fills.sum::<f64>())
 }
 
 pub(super) fn owns_position(trade: &Trade, position: f64) -> bool {
@@ -459,6 +476,41 @@ mod tests {
         assert!(!trade.clear_position_warning());
         assert!(trade.public_value().get("positionCheck").is_none());
         assert_eq!(trade.error.as_deref(), Some("other warning"));
+    }
+
+    #[test]
+    fn closing_a_fractional_position_does_not_lose_a_quantity_step() {
+        let mut trade = demo_trade();
+        trade.amount = 0.3;
+        let mut stop = order_record("stop-loss", "sell", 0.1, Some(98.0), &Value::Null, "triggered");
+        stop.execution = Some(Execution { filled: 0.1, quote: 9.8 });
+        trade.orders.push(stop);
+        assert_eq!(super::super::closing_order(&trade, 0.2).1, 0.2);
+        assert_eq!(super::super::closing_order(&trade, 0.4).1, 0.2);
+    }
+
+    #[test]
+    fn hedged_close_caps_each_attempt_at_the_remaining_strategy_quantity() {
+        use super::super::closing_order;
+
+        for (side, sign) in [(Side::Long, 1.0), (Side::Short, -1.0)] {
+            let mut trade = demo_trade();
+            trade.side = side;
+            let mut profit = order_record(LIMIT_EXIT, side.exit(), 0.5, None, &Value::Null, "filled");
+            profit.execution = Some(Execution { filled: 0.25, quote: 25.0 });
+            // The stream is ahead of the REST execution. Count the cumulative fill only once.
+            profit.reported_filled = Some(0.5);
+            trade.orders.push(profit);
+            assert_eq!(closing_order(&trade, sign * 2.0).1, 1.5);
+            assert_eq!(closing_order(&trade, sign).1, 1.0);
+
+            let mut exit = order_record("exit", side.exit(), 1.5, None, &Value::Null, "filled");
+            exit.execution = Some(Execution { filled: 1.0, quote: 100.0 });
+            trade.orders.push(exit);
+            assert_eq!(closing_order(&trade, sign * 1.5).1, 0.5);
+            trade.orders.last_mut().unwrap().execution.as_mut().unwrap().filled = 1.5;
+            assert_eq!(closing_order(&trade, sign).1, 0.0);
+        }
     }
 
     #[test]

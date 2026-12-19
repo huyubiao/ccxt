@@ -88,14 +88,7 @@ impl Trader {
             if trade.hold_expired(now_ms()) {
                 return Err("持仓已到期，正在等待后台平仓。".into());
             }
-            let recorded_exits: f64 = trade
-                .orders
-                .iter()
-                .filter(|order| !matches!(order.kind.as_str(), "entry" | "add-entry"))
-                .filter_map(|order| order.execution.as_ref())
-                .map(|execution| execution.filled)
-                .sum();
-            let managed = (trade.amount - recorded_exits).max(0.0);
+            let managed = trade.strategy_remaining();
             if remaining.abs() > managed + trade.amount * 1e-8 {
                 return Err("币安同向持仓超过这笔策略交易的剩余数量，请核对持仓后再操作。".into());
             }
@@ -264,11 +257,7 @@ impl Trader {
         &self, core: &mut TradingClient, trade: &mut Trade, entry_index: Option<usize>,
     ) -> TradeResult<()> {
         if let Err(error) = self.sync_spike_exits(core, trade, entry_index).await {
-            let covered = match entry_index {
-                Some(index) => trade.spike_stop_covers_batch(index),
-                None => trade.spike_stops_cover_remaining(),
-            };
-            if covered {
+            if trade.spike_has_fallback(entry_index) {
                 trade.error = Some(format!("分批挂单等待核对：{error}"));
                 return self.save(trade);
             }
@@ -280,6 +269,12 @@ impl Trader {
             trade.error = Some(format!("分批保护单设置失败：{error}"));
             self.save(trade)?;
             return Err(error);
+        }
+        if trade.error.as_deref().is_some_and(|s| s.starts_with("分批挂单等待核对："))
+            && trade.spike_stops_cover_remaining()
+        {
+            trade.error = None;
+            self.save(trade)?;
         }
         Ok(())
     }
@@ -314,6 +309,9 @@ impl Trader {
         price: f64,
     ) -> TradeResult<()> {
         let (side, amount, mut params) = closing_order(trade, position);
+        if amount == 0.0 {
+            return Err("本策略没有剩余可平仓数量。".into());
+        }
         params["timeInForce"] = json!("GTC");
         self.submit_exit(core, trade, LIMIT_EXIT, side, amount, price, params, None, false)
             .await
@@ -419,6 +417,8 @@ impl Trader {
             Ok(response) => {
                 let response = response.to_json();
                 let info = &response["info"];
+                let spike_stop = kind == STOP_LOSS && entry_index.is_some();
+                let confirmed = spike_stop && confirms_spike_stop(trade, index, info);
                 let order = &mut trade.orders[index];
                 order.exchange_id = order_id(&response["id"])
                     .or_else(|| order_id(&info[if limit { "orderId" } else { "algoId" }]));
@@ -429,6 +429,14 @@ impl Trader {
                     Some("CANCELED" | "EXPIRED" | "REJECTED")
                 ) {
                     order.status = "canceled".into();
+                } else if spike_stop {
+                    match info["algoStatus"].as_str() {
+                        Some("NEW") if confirmed => order.exchange_id = order_id(&info["algoId"]),
+                        Some("TRIGGERING" | "TRIGGERED" | "FINISHED") => order.stop_triggered = true,
+                        // An id alone is not confirmation. Keep the client id
+                        // so the existing lookup can reconcile before replacement.
+                        _ => order.exchange_id = None,
+                    }
                 }
                 self.save(trade)?;
                 if trade.orders[index].exchange_id.is_none() {
@@ -464,13 +472,16 @@ impl Trader {
     ) {
         for index in 0..trade.orders.len() {
             let order = &trade.orders[index];
-            if working(order, None) {
+            let was_working = working(order, None);
+            if was_working {
                 let _ = self.sync_exit(core, trade, index, false).await;
             }
             let order = &trade.orders[index];
-            if order.kind == STOP_LOSS && !order.spike_trend_stop && order.spike_stop_triggered() {
-                if let Some(entry_index) = order.entry_index {
-                    let _ = self.cancel_spike_profit(core, trade, entry_index).await;
+            if was_working && order.kind == STOP_LOSS && order.spike_stop_triggered() {
+                let _ = self.on_spike_stop_trigger(core, trade, index).await;
+            } else if order.kind == STOP_LOSS && order.spike_stop_triggered() && !order.spike_trend_stop {
+                if let Some(batch) = order.entry_index {
+                    let _ = self.cancel_spike_profit(core, trade, batch).await;
                 }
             }
         }
@@ -533,6 +544,14 @@ impl Trader {
         };
         if !matches_position(trade, &trade.orders[index], &response) {
             return Err("币安返回的订单与当前持仓方向不匹配。".into());
+        }
+        let order = &trade.orders[index];
+        if order.entry_index.is_some() && order.kind == STOP_LOSS && order.exchange_id.is_none()
+            && !matches!(response["algoStatus"].as_str(),
+                Some("TRIGGERING" | "TRIGGERED" | "FINISHED" | "CANCELED" | "EXPIRED" | "REJECTED"))
+            && !confirms_spike_stop(trade, index, &response)
+        {
+            return Err("止损单状态或数量尚未确认。".into());
         }
         let order = &mut trade.orders[index];
         if limit {
@@ -789,6 +808,21 @@ async fn exit_request(
     }))
     .await
     .map(|value| value.to_json())
+}
+
+fn confirms_spike_stop(trade: &Trade, index: usize, response: &Value) -> bool {
+    let Some(id) = order_id(&response["algoId"]) else { return false; };
+    let order = &trade.orders[index];
+    response["algoStatus"] == "NEW"
+        && matches_position(trade, order, response)
+        && number(&response["quantity"]) == Some(order.amount)
+        && number(&response["triggerPrice"]) == order.trigger_price
+        && response["clientAlgoId"].as_str().is_none_or(|client_id| {
+            order.client_order_id.as_deref() == Some(client_id)
+        })
+        && !trade.orders.iter().enumerate().any(|(other, stop)| {
+            other != index && stop.kind == STOP_LOSS && stop.exchange_id.as_ref() == Some(&id)
+        })
 }
 
 fn matches_position(trade: &Trade, order: &TradeOrder, response: &Value) -> bool {

@@ -566,10 +566,19 @@ impl Store {
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE trade_notification SET delivery='unknown' WHERE delivery='sending' AND lastAttempt<=?", [now - 60_000])?;
-        let row = tx.query_row("UPDATE trade_notification SET delivery='sending',attempts=attempts+1,lastAttempt=?
-            WHERE id=(SELECT id FROM trade_notification WHERE delivery='queued' AND nextAttempt<=? ORDER BY nextAttempt,rowid LIMIT 1)
+        // A fill can precede the first score. Leave only that round queued during its
+        // existing lookup window, without spending a delivery attempt or blocking other rounds.
+        let row = tx.query_row("UPDATE trade_notification SET delivery='sending',attempts=attempts+1,lastAttempt=?1
+            WHERE id=(SELECT n.id FROM trade_notification n WHERE n.delivery='queued' AND n.nextAttempt<=?1
+                AND NOT EXISTS (SELECT 1 FROM monitor_alert a
+                    WHERE json_extract(a.event,'$.roundId')=json_extract(n.event,'$.round_id')
+                    AND json_extract(a.event,'$.time')>?2
+                    AND json_type(a.event,'$.observationMinutes') IS NULL
+                    AND json_extract(a.event,'$.continuation.status')='pending'
+                    AND json_extract(a.event,'$.continuation.score.total') IS NULL)
+                ORDER BY n.nextAttempt,n.rowid LIMIT 1)
             AND EXISTS (SELECT 1 FROM monitor_rule WHERE key=1 AND json_extract(value,'$.notify')=1)
-            RETURNING id,event,attempts", [now, now], |row| {
+            RETURNING id,event,attempts", [now, now - crate::spike_trade::MARKET_STATE_TIMEOUT_MS], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
             }).optional()?;
         tx.commit()?;

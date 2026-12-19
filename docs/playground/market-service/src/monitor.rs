@@ -347,6 +347,7 @@ impl Monitor {
         event["kind"] = json!("market-spike");
         if first {
             event["marketStateLookbackHours"] = json!(self.rule.continuation.lookback_hours);
+            event["observationUpPercent"] = json!(self.rule.observation.up_percent);
         }
         if let Some(until) = paused_until {
             event["openingOrder"] = json!({"status":"drawdown-paused","pausedUntil":until,"error":DRAWDOWN_PAUSE_REASON});
@@ -802,6 +803,7 @@ mod tests {
         monitor.observe(&contract, Sample { time: trigger, price: 106.0 }).unwrap();
         let round = format!("{}:1:{trigger}", contract.id);
         let first = store.round_alert(&round, None).unwrap().unwrap();
+        assert_eq!(first["observationUpPercent"], monitor.rule.observation.up_percent);
         assert_eq!(first["level"], 1);
         assert_eq!(first["threshold"], 4.0);
         assert!(first.get("marketStateBaselinePercent").is_none());

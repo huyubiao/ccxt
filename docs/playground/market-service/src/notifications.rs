@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
-use chrono::{DateTime, FixedOffset};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -15,7 +14,7 @@ use tokio::sync::{watch, Mutex};
 use crate::now_ms;
 use crate::store::Store;
 use crate::strategy::{MARKET_SPIKE_ID, MARKET_SPIKE_NAME};
-use crate::trading::{Mode, Side, Trade, EXECUTION_RETRY_MS};
+use crate::trading::{Mode, ScoredIncreaseTrigger, Side, Trade, EXECUTION_RETRY_MS};
 
 #[derive(Default, Deserialize, Serialize)]
 struct Config {
@@ -277,6 +276,10 @@ const ESTIMATED_TAKER_FEE_RATE: f64 = 0.0005;
 pub(crate) struct TradeNotification {
     pub(crate) message: Message,
     reconcile_trade: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<ScoredIncreaseTrigger>,
 }
 
 impl TradeNotification {
@@ -285,13 +288,70 @@ impl TradeNotification {
     }
 
     fn resolve(self, store: &Store) -> Message {
-        if let Some(trade) = self.reconcile_trade.as_deref()
+        let mut message = if let Some(trade) = self.reconcile_trade.as_deref()
             .and_then(|id| store.trade(id).ok().flatten())
             .and_then(|value| serde_json::from_value::<Trade>(value).ok())
         {
-            return close_message(&trade, net_pnl(&trade));
+            close_message(&trade, net_pnl(&trade))
+        } else {
+            self.message
+        };
+        if self.round_id.is_some() || self.trigger.is_some() {
+            let first = self.round_id.as_deref()
+                .and_then(|id| store.round_alert(id, None).ok().flatten())
+                .filter(|alert| alert.get("observationMinutes").is_none());
+            append_score(&mut message, first.as_ref().unwrap_or(&Value::Null), self.trigger);
         }
-        self.message
+        message
+    }
+}
+
+fn append_score(message: &mut Message, first: &Value, trigger: Option<ScoredIncreaseTrigger>) {
+    let evaluation = &first["continuation"];
+    let score = &evaluation["score"];
+    let state = &score["marketState"];
+    let level = first["level"].as_u64().or_else(|| trigger.map(|t| u64::from(t.alert_level)));
+    let mut source = level.map_or_else(|| "首报".to_owned(), |level| format!("首报 {level} 级"));
+    if let Some(up) = first["threshold"].as_f64().or_else(|| state["baselinePercent"].as_f64()) {
+        source.push_str(&format!(" · 首报涨幅阈值 {up}%"));
+    }
+    if let Some(up) = first["observationUpPercent"].as_f64() {
+        source.push_str(&format!(" · 告警升级阈值 {up}%"));
+    }
+    message.lines.push(String::new());
+    message.lines.push(source);
+
+    let mut summary = match score["pricePoints"].as_u64() {
+        Some(points) if score["liquidationPoints"].is_u64() => {
+            format!("涨跌幅：{points}/60 分 · 强平：{}/10 分", score["liquidationPoints"])
+        }
+        Some(points) if score["priceMaxPoints"] == 100 || score.get("marketState").is_some() => {
+            let max = score["priceMaxPoints"].as_u64().unwrap_or(35);
+            format!("异动前长线走势：{points}/{max} 分")
+        }
+        _ => {
+            if let Some(trigger) = trigger {
+                format!("补仓触发评分：{} 分", trigger.score)
+            } else if let Some(total) = score["total"].as_u64() {
+                format!("首报评分：{total} 分")
+            } else {
+                message.lines.push("暂无评分".into());
+                return;
+            }
+        }
+    };
+    let target = evaluation["target"].as_u64()
+        .or_else(|| trigger.map(|t| u64::from(t.minimum_score)))
+        .or_else(|| (score["priceMaxPoints"] == 100).then_some(u64::from(crate::spike_trade::MIN_INCREASE_SCORE)));
+    if let Some(target) = target {
+        summary.push_str(&format!(" · 补仓评分门槛 {target} 分"));
+    }
+    message.lines.push(summary);
+
+    if let (Some(count), Some(range)) = (state["candleCount"].as_u64(), state["rangePercent"].as_f64()) {
+        message.lines.push(format!("异动前{count} 根小时线 · 振幅 {range:.2}%"));
+    } else if score.get("marketState") == Some(&Value::Null) && score["pricePoints"] == 0 {
+        message.lines.push("历史行情不足或获取失败，走势计 0 分".into());
     }
 }
 
@@ -306,6 +366,12 @@ pub(crate) fn trade_notifications(
         return Vec::new();
     }
     let mut notifications = Vec::new();
+    let notification = |message, reconcile_trade| TradeNotification {
+        message,
+        reconcile_trade,
+        round_id: trade.round_id.clone(),
+        trigger: trade.orders.iter().find_map(|order| order.increase_trigger),
+    };
     for (index, order) in trade.orders.iter().enumerate() {
         if !matches!(order.kind.as_str(), "entry" | "add-entry") {
             continue;
@@ -316,13 +382,13 @@ pub(crate) fn trade_notifications(
         }
         let action = if order.kind == "entry" { "自动开仓成交" } else { "自动补仓成交" };
         let id = format!("{}:entry:{index}", trade.id);
-        let mut message = trade_message(trade, action, id, now);
+        let mut message = trade_message(trade, action, id);
         message.lines.push(format!(
             "成交均价 {} USDT · 数量 {} · 成交额 {} USDT",
             execution.average(), execution.filled, execution.quote
         ));
         message.lines.push("盈亏状态：持仓中，尚未结算".into());
-        notifications.push((TradeNotification { message, reconcile_trade: None }, now));
+        notifications.push((notification(message, None), now));
     }
     if trade.status == "closed" {
         let pnl = net_pnl(trade);
@@ -330,12 +396,12 @@ pub(crate) fn trade_notifications(
             && trade.orders.iter().any(|order| trade.order_needs_execution(order));
         let reconcile_trade = waiting_for_fills.then(|| trade.id.clone());
         let due = if waiting_for_fills { now + EXECUTION_RETRY_MS + 5_000 } else { now };
-        notifications.push((TradeNotification { message: close_message(trade, pnl), reconcile_trade }, due));
+        notifications.push((notification(close_message(trade, pnl), reconcile_trade), due));
     }
     notifications
 }
 
-fn trade_message(trade: &Trade, action: &str, id: String, time: i64) -> Message {
+fn trade_message(trade: &Trade, action: &str, id: String) -> Message {
     let mode = match trade.mode {
         Mode::Demo => "模拟盘",
         Mode::Live => "实盘",
@@ -345,21 +411,16 @@ fn trade_message(trade: &Trade, action: &str, id: String, time: i64) -> Message 
         Side::Long => "做多",
         Side::Short => "做空",
     };
-    let mut lines = vec![format!("{mode} · {side}")];
-    if let Some(date) = DateTime::from_timestamp_millis(time) {
-        let local = date.with_timezone(&FixedOffset::east_opt(28_800).unwrap());
-        lines.push(format!("{}（北京时间）", local.format("%Y/%-m/%-d %H:%M:%S")));
-    }
+    let name = MARKET_SPIKE_NAME.trim_end_matches("策略");
     Message {
-        title: format!("【{MARKET_SPIKE_NAME}】{} {action}", trade.symbol),
-        lines,
+        title: format!("【{name}】{} {action}", trade.symbol),
+        lines: vec![format!("{mode} · {side}")],
         id: Some(id),
     }
 }
 
 fn close_message(trade: &Trade, pnl: Option<f64>) -> Message {
-    let mut message = trade_message(trade, "已平仓", format!("{}:close", trade.id),
-        trade.closed_at.unwrap_or_else(now_ms));
+    let mut message = trade_message(trade, "已平仓", format!("{}:close", trade.id));
     if let Some(reason) = &trade.exit_reason {
         message.lines.push(format!("平仓原因：{reason}"));
     }
@@ -513,6 +574,133 @@ mod tests {
         store.finish_delivery(&closing.id, closing.attempts, "sent", now_ms()).unwrap();
         store.save_managed_trade(&trade).unwrap();
         assert!(store.claim_delivery(now_ms()).unwrap().is_none());
+    }
+
+    fn opening_with_pending_score() -> (Store, Trade, i64) {
+        let store = Store::open_memory().unwrap();
+        let rule = Rule { enabled: true, notify: true, ..Rule::default() };
+        store.save_rule(rule).unwrap();
+        let now = now_ms();
+        assert!(store.heartbeat("owner", "connected", now).unwrap());
+        let alert = json!({"symbol":"BTCUSDT","time":now,"roundId":"round","level":2,
+            "threshold":4.0,"observationUpPercent":3.25,
+            "continuation":{"status":"pending"}});
+        assert!(store.confirm("first", &alert, rule, "owner", 0, now).unwrap());
+        let mut trade = trade();
+        trade.round_id = Some("round".into());
+        store.reserve_trade(&trade.to_value(), |_| Ok(())).unwrap();
+        trade.orders.push(order("entry", "buy", 1.0, 100.0));
+        trade.status = "open".into();
+        store.save_managed_trade(&trade).unwrap();
+        (store, trade, now)
+    }
+
+    #[test]
+    fn entry_message_matches_the_dingtalk_layout() {
+        let before = trade();
+        let mut after = before.clone();
+        after.orders.push(order("entry", "buy", 0.001, 95.0));
+        let (event, _) = trade_notifications(&before, &after, now_ms()).pop().unwrap();
+        let mut message = event.message;
+        let first = json!({"level":2,"threshold":3.1,"observationUpPercent":3.1,
+            "continuation":{"target":60,"score":{"total":95,"pricePoints":95,"priceMaxPoints":100,
+                "marketState":{"candleCount":12,"rangePercent":5.0,"baselinePercent":3.1}}}});
+        append_score(&mut message, &first, None);
+        assert_eq!(message.text(), concat!(
+            "【异动上涨监控】BTCUSDT 自动开仓成交\n",
+            "模拟盘 · 做多\n",
+            "成交均价 95000 USDT · 数量 0.001 · 成交额 95 USDT\n",
+            "盈亏状态：持仓中，尚未结算\n\n",
+            "首报 2 级 · 首报涨幅阈值 3.1% · 告警升级阈值 3.1%\n",
+            "异动前长线走势：95/100 分 · 补仓评分门槛 60 分\n",
+            "异动前12 根小时线 · 振幅 5.00%",
+        ));
+    }
+
+    #[test]
+    fn older_alerts_do_not_invent_an_upgrade_threshold() {
+        let first = json!({"level":1,"continuation":{"score":{
+            "total":80,"pricePoints":80,"priceMaxPoints":100,
+            "marketState":{"baselinePercent":4.5,"candleCount":6,"rangePercent":9.0}
+        }}});
+        let mut message = trade_message(&trade(), "已平仓", "trade:close".into());
+        append_score(&mut message, &first, None);
+        assert!(message.text().contains("首报 1 级 · 首报涨幅阈值 4.5%\n"));
+        assert!(!message.text().contains("告警升级阈值"));
+    }
+
+    #[test]
+    fn fills_and_close_use_the_first_score_even_when_it_arrives_after_the_fill() {
+        let (store, mut trade, now) = opening_with_pending_score();
+        assert!(store.claim_delivery(now_ms()).unwrap().is_none());
+
+        let upgrade = json!({"symbol":"BTCUSDT","time":now+1,"roundId":"round","level":3,
+            "observationMinutes":5,"continuation":{"status":"pending"}});
+        assert!(store.confirm("upgrade", &upgrade, store.rule().unwrap(), "owner", 0, now+1).unwrap());
+        let score = json!({"total":95,"pricePoints":95,"priceMaxPoints":100,
+            "marketState":{"candleCount":12,"rangePercent":5.0,"baselinePercent":4.0}});
+        store.save_spike_metrics("first", "owner", &json!({}), Some(&score)).unwrap();
+        let check = |action: &str| {
+            let delivery = store.claim_delivery(now_ms()).unwrap().unwrap();
+            assert_eq!(delivery.attempts, 1);
+            let text = delivery.event.resolve(&store).text();
+            assert!(text.contains(action));
+            assert!(text.ends_with(concat!(
+                "\n\n首报 2 级 · 首报涨幅阈值 4% · 告警升级阈值 3.25%\n",
+                "异动前长线走势：95/100 分 · 补仓评分门槛 60 分\n",
+                "异动前12 根小时线 · 振幅 5.00%",
+            )));
+            store.finish_delivery(&delivery.id, delivery.attempts, "sent", now_ms()).unwrap();
+        };
+        check("自动开仓成交");
+        trade.orders.push(order("add-entry", "buy", 1.0, 100.0));
+        store.save_managed_trade(&trade).unwrap();
+        check("自动补仓成交");
+        trade.orders.push(order("exit", "sell", 2.0, 210.0));
+        trade.status = "closed".into();
+        store.save_managed_trade(&trade).unwrap();
+        check("已平仓");
+        assert!(store.claim_delivery(now_ms()).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_score_has_a_deadline_and_is_not_a_zero_score() {
+        let (store, mut trade, now) = opening_with_pending_score();
+        assert!(store.claim_delivery(now + 4_999).unwrap().is_none());
+        let message = store.claim_delivery(now + 5_000).unwrap().unwrap().event.resolve(&store);
+        assert!(message.text().contains("暂无评分"));
+        assert!(message.text().contains("首报涨幅阈值 4% · 告警升级阈值 3.25%"));
+        assert!(!message.text().contains("0/100"));
+
+        let score = json!({"total":0,"pricePoints":0,"priceMaxPoints":100,"marketState":null});
+        store.save_spike_metrics("first", "owner", &json!({}), Some(&score)).unwrap();
+        trade.status = "closed".into();
+        trade.orders.push(order("exit", "sell", 1.0, 100.0));
+        store.save_managed_trade(&trade).unwrap();
+        let text = store.claim_delivery(now_ms()).unwrap().unwrap().event.resolve(&store).text();
+        assert!(text.contains("异动前长线走势：0/100 分"));
+        assert!(text.contains("历史行情不足或获取失败"));
+    }
+
+    #[test]
+    fn a_pending_round_does_not_block_another_round_with_only_a_saved_trigger() {
+        let (store, _, _) = opening_with_pending_score();
+        let mut other = trade();
+        other.id = "other".into();
+        other.round_id = Some("removed".into());
+        other.status = "open".into();
+        other.orders.push(order("entry", "buy", 1.0, 100.0));
+        store.reserve_trade(&other.to_value(), |_| Ok(())).unwrap();
+        let mut addition = order("add-entry", "buy", 1.0, 120.0);
+        addition.increase_trigger = Some(ScoredIncreaseTrigger {
+            alert_time: now_ms(), alert_level: 1, score: 75, minimum_score: 65,
+        });
+        other.orders.push(addition);
+        store.save_managed_trade(&other).unwrap();
+        let text = store.claim_delivery(now_ms()).unwrap().unwrap().event.resolve(&store).text();
+        assert!(text.contains("自动补仓成交"));
+        assert!(text.contains("首报 1 级\n补仓触发评分：75 分 · 补仓评分门槛 65 分"));
+        assert!(!text.contains("异动前长线走势"));
     }
 
     #[test]

@@ -472,8 +472,17 @@ delivery. On the local settings page, enter up to 500 characters of custom text
 or leave the test message field blank to send the default. Then click
 **异动上涨监控策略 → 开启钉钉通知** to send trade notifications from the local
 backend. Notifications start off by default. The strategy sends a message
-after an automatic entry fills, and again after the position is
-fully closed, including manual closes. The close message shows estimated
+after an automatic entry or addition fills, and again after the position is
+fully closed, including manual closes. A blank line separates the trade
+details from the first alert's level, rise threshold and upgrade threshold.
+These thresholds reflect the settings at the start of the round. Older
+alerts without a saved upgrade threshold omit it. The next two lines show
+the pre-alert trend score alongside the minimum score for adding to the
+position, followed by the hourly candle count and price range.
+If scoring is still pending, delivery can wait until
+five seconds after the first alert. A missing score is shown as **暂无评分**,
+distinct from a recorded zero for unavailable history. No additional
+market data requests are made. The close message shows estimated
 net profit or loss using the same standard fee estimate as the trade history.
 If fills are incomplete, the message reports that the result needs verification.
 Price alerts appear in **告警记录**. **停止钉钉通知** pauses strategy trade notifications.
@@ -565,7 +574,11 @@ SQLite 告警记录也保存评分和已汇总的指标，升级告警会沿用�
 拒单记录包含下单环境（模拟盘或实盘）、币安错误码和原始说明。
 日志也记录启动时的时钟偏差和安全的交易关联标识，便于和告警、下单记录对照。
 
-当前账户进行中的交易可使用 **市价平仓** 按钮。
+分批止盈后调整止损数量、上移阶梯或趋势止损时，后台先挂新止损，确认订单编号、方向、数量和触发价后再撤旧单。新单被拒时保留仍能覆盖剩余数量的旧单，后续巡检重试。回执不明时先按客户订单编号核对，避免重复提交。没有可用止损兜底时，仍按原流程尝试市价平仓。
+
+新旧止损短暂并存时，两单都有可能触发。旧单撤销失败会显示提示，后台优先重试撤单。确认同批同类止损已触发时，会尝试撤销另一张止损。旧单数量偏大或有重复止损时，不允许补仓。阶梯止损换单完成前不推进级别。
+
+当前账户进行中的交易可使用 **市价平仓** 按钮。双向持仓每次市价平仓的数量上限取交易所同方向持仓和本策略剩余数量的较小值。策略剩余数量按累计开仓量扣除已知出场成交量计算，同一订单的推送和查询结果只计一次。已收到市价单回执但成交数量尚未确认时，等待原有成交核对流程，不重复提交。策略仓位已全部平掉后，不会继续平掉同方向的额外仓位。
 按仓位整体管理的旧交易可打开 **管理持仓**，输入限价提交 **限价平多** 或 **限价平空**，数量取币安当前的剩余策略仓位。
 同笔持仓可有一张限价平仓单，页面显示部分成交数量，并可撤销剩余挂单。
 止损和止盈可按 USDT 触发价分别调整。多仓止损须低于标记价，止盈须高于标记价，空仓方向相反。

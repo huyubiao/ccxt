@@ -21,10 +21,10 @@ use crate::trading::{
 };
 
 const MAX_UPGRADE_SCORE_AGE_MS: i64 = 45_000;
-const MARKET_STATE_TIMEOUT_MS: i64 = 5_000;
+pub(crate) const MARKET_STATE_TIMEOUT_MS: i64 = 5_000;
 const MARKET_STATE_MAX_POINTS: u8 = 100;
 const SIDEWAYS_DEDUCTION_STEP: f64 = 0.05;
-const MIN_INCREASE_SCORE: u8 = 60;
+pub(crate) const MIN_INCREASE_SCORE: u8 = 60;
 
 fn scored_increase_target(initial: f64, score: u8) -> Option<f64> {
     (score >= MIN_INCREASE_SCORE).then(|| initial * (1.0 + 0.04 * f64::from(score - MIN_INCREASE_SCORE)))

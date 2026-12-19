@@ -395,6 +395,40 @@ impl Trader {
         Ok(())
     }
 
+    /// A trigger wins the race with a replacement. Only its own batch and
+    /// stop group share the quantity being sold.
+    pub(super) async fn on_spike_stop_trigger(
+        &self, core: &mut TradingClient, trade: &mut Trade, index: usize,
+    ) -> TradeResult<()> {
+        let Some(batch) = trade.orders[index].entry_index else { return Ok(()); };
+        let trend = trade.orders[index].spike_trend_stop;
+        let mut result = Ok(());
+        for other in 0..trade.orders.len() {
+            let order = &trade.orders[other];
+            if other != index && order.entry_index == Some(batch) && order.spike_trend_stop == trend
+                && working(order, Some(STOP_LOSS)) && !order.spike_stop_triggered()
+            {
+                result = result.and(self.sync_exit(core, trade, other, true).await);
+            }
+        }
+        if !trend {
+            result = result.and(self.cancel_spike_profit(core, trade, batch).await);
+        }
+        result
+    }
+
+    async fn retire_spike_stop(
+        &self, core: &mut TradingClient, trade: &mut Trade, index: usize,
+    ) -> TradeResult<bool> {
+        let canceled = self.sync_exit(core, trade, index, true).await;
+        if trade.orders[index].spike_stop_triggered() {
+            self.on_spike_stop_trigger(core, trade, index).await?;
+            return Ok(false);
+        }
+        canceled.map_err(|error| format!("同一分仓可能有重复止损，待重试撤销旧单：{error}"))?;
+        Ok(true)
+    }
+
     pub(super) async fn sync_spike_exits(
         &self,
         core: &mut TradingClient,
@@ -492,14 +526,35 @@ impl Trader {
                 self.sync_exit(core, trade, index, false).await?;
             }
         }
-        let stops: Vec<_> = stops.into_iter().filter(|&index| working(&trade.orders[index], None)).collect();
+        let mut stops: Vec<_> = stops.into_iter().filter(|&index| working(&trade.orders[index], None)).collect();
+        if let Some(&index) = stops.iter().find(|&&i| trade.orders[i].spike_stop_triggered()) {
+            self.on_spike_stop_trigger(core, trade, index).await?;
+            return Ok((None, false));
+        }
+        if stops.iter().any(|&i| trade.orders[i].exchange_id.is_none()) {
+            return Err("止损回执待核对，保留原单。".into());
+        }
+        // A previous attempt may have stopped between POST and DELETE. Keep
+        // the newest confirmed cover and retry cleanup before any further POST.
+        let required = trade.spike_remaining(entry_index, trend);
+        if stops.len() > 1 && required >= step / 2.0 {
+            let keep = stops.iter().rev().copied()
+                .find(|&i| trade.orders[i].amount + step / 2.0 >= required)
+                .ok_or("重复止损均未覆盖剩余数量。")?;
+            for &index in &stops {
+                if index != keep && !self.retire_spike_stop(core, trade, index).await? {
+                    return Ok((None, false));
+                }
+            }
+            stops.retain(|&index| index == keep);
+        }
         let stopped = trade.orders.iter().any(|order| matches_group(order) && order.spike_stop_triggered());
         let at_stop = stops.iter().any(|&index| trade.orders[index].trigger_price.is_some_and(|price| mark <= price));
         if !trend && (stopped || at_stop || trade.spike_remaining(entry_index, false) < step / 2.0) {
             self.cancel_spike_profit(core, trade, entry_index).await?;
         }
         let remaining = floor_to_step(trade.spike_remaining(entry_index, trend).max(0.0), step);
-        if at_stop || stops.iter().any(|&index| trade.orders[index].spike_stop_triggered()) {
+        if at_stop {
             // The exchange is executing a stop. Reconcile the child before replacing anything.
             return Ok((None, false));
         }
@@ -510,8 +565,9 @@ impl Trader {
             return Ok((None, false));
         }
         let initial = round_stop(&core.core, &trade.unified_symbol, initial)?;
-        let current = trade.orders.iter().rev()
-            .find(|order| matches_group(order) && order.exchange_id.is_some())
+        let current = stops.last().map(|&i| &trade.orders[i]).or_else(|| {
+            trade.orders.iter().rev().find(|order| matches_group(order) && order.exchange_id.is_some())
+        })
             .and_then(|order| order.trigger_price)
             .unwrap_or(initial).max(initial);
         let price = lift.map_or(current, |candidate| raised_stop(current, candidate, mark));
@@ -523,45 +579,22 @@ impl Trader {
         if price >= mark {
             return Err("该仓位已到止损价，需执行市价保护。".into());
         }
-        let mut stale = Vec::new();
-        for index in stops.into_iter().filter(|index| Some(*index) != existing) {
-            // Split exits share one Binance position. Cancel the old stop first so it
-            // cannot race its replacement and consume the other tranche.
-            if trade.spike_trend.is_some() || trade.orders[index].amount > remaining + step / 2.0 {
-                let cancellation = self.sync_exit(core, trade, index, true).await;
-                if trade.orders[index].spike_stop_triggered() {
-                    if !trend {
-                        self.cancel_spike_profit(core, trade, entry_index).await?;
-                    }
+        if existing.is_none() {
+            let replacement = trade.orders.len();
+            self.place_spike_stop(core, trade, entry_index, trend, remaining, price).await?;
+            let order = &trade.orders[replacement];
+            if order.spike_stop_triggered() {
+                self.on_spike_stop_trigger(core, trade, replacement).await?;
+                return Ok((None, false));
+            }
+            if !working(order, Some(STOP_LOSS)) || order.exchange_id.is_none() {
+                return Err("新止损单尚未确认，保留原单。".into());
+            }
+            for index in stops {
+                if !self.retire_spike_stop(core, trade, index).await? {
                     return Ok((None, false));
                 }
-                cancellation?;
-            } else {
-                stale.push(index);
             }
-        }
-        if existing.is_none() {
-            if let Err(error) = self.place_spike_stop(core, trade, entry_index, trend, remaining, price).await {
-                let still_protected = stale.iter().any(|&index| {
-                    let order = &trade.orders[index];
-                    working(order, None) && order.exchange_id.is_some()
-                        && (order.amount - remaining).abs() < step / 2.0
-                });
-                let rejected = trade.orders.last().is_some_and(|order| {
-                    matches_group(order) && matches!(order.status.as_str(), "failed" | "canceled")
-                });
-                if price > current && (still_protected || (trade.spike_trend.is_some() && rejected
-                    && self.place_spike_stop(core, trade, entry_index, trend, remaining, current).await.is_ok()))
-                {
-                    trade.error = Some(format!("上移止损失败，继续使用原止损：{error}"));
-                    self.save(trade)?;
-                    return Ok((Some(current), false));
-                }
-                return Err(error);
-            }
-        }
-        for index in stale {
-            self.sync_exit(core, trade, index, true).await?;
         }
         Ok((Some(price), !stopped))
     }
@@ -586,16 +619,16 @@ impl Trade {
             let remaining = floor_to_step(self.spike_remaining(index, false).max(0.0), step);
             if remaining == 0.0 { continue; }
             active += 1;
-            for stop in self.orders.iter().filter(|stop| {
+            let mut stops = self.orders.iter().filter(|stop| {
                 stop.entry_index == Some(index) && !stop.spike_trend_stop && working(stop, Some(STOP_LOSS))
-                    && stop.trigger_price == Some(target) && (stop.amount - remaining).abs() < step / 2.0
-                    && !stop.spike_stop_triggered()
-            }) {
-                if stop.exchange_id.is_some() {
-                    protected += 1;
-                    break;
-                }
+            });
+            let Some(stop) = stops.next() else { continue; };
+            if stops.next().is_some() || stop.exchange_id.is_none() {
                 pending = true;
+            } else if stop.trigger_price == Some(target) && (stop.amount - remaining).abs() < step / 2.0
+                && !stop.spike_stop_triggered()
+            {
+                protected += 1;
             }
         }
         let Some(trailing) = self.spike_trailing.as_mut() else { return; };
@@ -628,10 +661,21 @@ impl Trade {
             .iter()
             .enumerate()
             .filter(|(_, order)| order.spike_exit.is_some() && order.execution.is_some())
-            .all(|(index, _)| self.spike_stop_covers_batch(index))
+            .all(|(index, _)| self.spike_stop_covers_batch(index, false))
     }
 
-    pub(super) fn spike_stop_covers_batch(&self, index: usize) -> bool {
+    // Only emergency-close decisions can rely on an oversized old stop or
+    // overlapping stops. Never allow an increase on this weaker condition.
+    pub(super) fn spike_has_fallback(&self, only_entry: Option<usize>) -> bool {
+        if let Some(index) = only_entry {
+            return self.spike_stop_covers_batch(index, true);
+        }
+        self.orders.iter().enumerate()
+            .filter(|(_, order)| order.spike_exit.is_some() && order.execution.is_some())
+            .all(|(index, _)| self.spike_stop_covers_batch(index, true))
+    }
+
+    fn spike_stop_covers_batch(&self, index: usize, fallback: bool) -> bool {
         let Some(execution) = self.orders.get(index).and_then(|order| order.execution.as_ref()) else {
             return false;
         };
@@ -642,6 +686,10 @@ impl Trade {
                 order.entry_index == Some(index) && order.spike_trend_stop == trend
                     && working(order, Some(STOP_LOSS))
             });
+            if fallback && remaining > tolerance {
+                return stops.any(|stop| stop.exchange_id.is_some() && !stop.spike_stop_triggered()
+                    && stop.amount + tolerance >= remaining);
+            }
             match (stops.next(), stops.next()) {
                 (None, None) => remaining.abs() <= tolerance,
                 (Some(stop), None) => remaining > tolerance && (stop.amount - remaining).abs() <= tolerance
@@ -864,8 +912,8 @@ mod tests {
         assert!(trade.spike_stops_cover_remaining());
         assert_eq!(trade.orders[3].status, "placed");
         assert_eq!(*requests.lock().unwrap(), [
-            "stop 6 @ 98", "stop 4 @ 98", "profit 2 @ 104", "cancel 101", "stop 5 @ 98",
-            "cancel 102", "stop 4 @ 114",
+            "stop 6 @ 98", "stop 4 @ 98", "profit 2 @ 104", "stop 5 @ 98", "cancel 101",
+            "stop 4 @ 114", "cancel 102",
         ]);
         server.abort();
     }
@@ -937,6 +985,14 @@ mod tests {
         trade.finish_spike_lift(105.0, 0.1);
         assert_eq!(trade.spike_trailing.unwrap().pending_stop, Some(105.0));
         trade.orders[3].trigger_price = Some(105.0);
+        let mut old = trade.orders[1].clone();
+        old.trigger_price = Some(98.0);
+        old.exchange_id = Some("old".into());
+        trade.orders.push(old);
+        trade.finish_spike_lift(105.0, 0.1);
+        assert_eq!(trade.spike_trailing.unwrap().level, 1);
+        assert_eq!(trade.spike_trailing.unwrap().pending_stop, Some(105.0));
+        trade.orders.last_mut().unwrap().status = "canceled".into();
         trade.finish_spike_lift(105.0, 0.1);
         assert_eq!(trade.spike_trailing.unwrap().level, 2);
         assert_eq!(trade.stop_loss, Some(105.0));

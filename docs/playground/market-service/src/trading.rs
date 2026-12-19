@@ -359,7 +359,7 @@ pub struct TradeOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entry_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    increase_trigger: Option<ScoredIncreaseTrigger>,
+    pub(crate) increase_trigger: Option<ScoredIncreaseTrigger>,
     pub exchange_id: Option<String>,
     client_order_id: Option<String>,
     pub average: Option<f64>,
@@ -402,7 +402,7 @@ pub struct Trade {
     pub id: String,
     pub strategy: StrategyRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    round_id: Option<String>,
+    pub(crate) round_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_round_notional: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1266,7 +1266,7 @@ impl Trader {
         self.save(trade).is_ok()
     }
 
-    /// Finalize after the position is gone and working exits have been reconciled.
+    /// Finalize after the strategy position is gone and working exits have been reconciled.
     async fn finish_exchange_exit(&self, core: &mut TradingClient, trade: &mut Trade) {
         trade.clear_position_warning();
         if let Err(error) = self.cancel_exits(core, trade, None).await {
@@ -1304,6 +1304,12 @@ impl Trader {
             let _ = self.save(trade);
             return;
         }
+        // Cancellations may report final fills. A retry must not close someone
+        // else's contracts just because the exchange still reports a position.
+        if trade.hedged && trade.strategy_remaining() == 0.0 {
+            self.finish_exchange_exit(core, trade).await;
+            return;
+        }
         let remaining = match trade_position(core, trade).await {
             Ok(amount) => amount,
             Err(error) => {
@@ -1313,6 +1319,13 @@ impl Trader {
             }
         };
         if remaining.abs() > 0.0 {
+            if trade.hedged && trade.orders.iter().any(|order| {
+                order.kind == "exit" && order.status == "filled" && order.execution.is_none()
+            }) {
+                trade.error = Some("上次市价平仓成交数量待核对，暂停重复平仓。".into());
+                let _ = self.save(trade);
+                return;
+            }
             let (side, amount, params) = closing_order(trade, remaining);
             match place(core, &trade.unified_symbol, side, amount, params).await {
                 Ok(order) => {
@@ -1330,7 +1343,8 @@ impl Trader {
                 }
             }
             match trade_position(core, trade).await {
-                Ok(remaining) if remaining == 0.0 => {}
+                Ok(0.0) => {}
+                Ok(_) if trade.hedged && trade.strategy_remaining() == 0.0 => {}
                 Ok(_) => return,
                 Err(error) => {
                     trade.error = Some(format!("平仓成交待核对：{error}"));
@@ -1737,7 +1751,8 @@ async fn trade_position(core: &mut TradingClient, trade: &Trade) -> TradeResult<
 
 fn closing_order(trade: &Trade, remaining: f64) -> (&'static str, f64, Value) {
     if trade.hedged {
-        (trade.side.exit(), remaining.abs().min(trade.amount), json!({"positionSide": trade.side.position_side()}))
+        let amount = remaining.abs().min(trade.strategy_remaining());
+        (trade.side.exit(), amount, json!({"positionSide": trade.side.position_side()}))
     } else {
         let order_side = if remaining > 0.0 { "sell" } else { "buy" };
         (order_side, remaining.abs(), json!({"reduceOnly": true}))
