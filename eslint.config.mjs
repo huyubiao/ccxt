@@ -227,7 +227,7 @@ export default [
     {
         ignores: [
             'build/**',
-            'docs/playground/**',
+            'apps/trading/**',
         ],
     },
     {

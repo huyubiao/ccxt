@@ -1,28 +1,13 @@
-# dependencies
-node_modules/
-
-# next.js
+# Local state and build artifacts retained from before the apps/trading move.
+.cache/
+.env
+.env*.local
 .next/
 .next-dev/
-out/
 next-env.d.ts
 *.tsbuildinfo
-
-# env
-.env.local
-.env*.local
-
-# language runtimes — entirely provisioned by scripts/setup-runtimes.sh
-runtime/
-
-# precompiled Rust market service
-market-service/bin/
-
-# misc
-.DS_Store
 *.log
-.cache/holders/
-.cache/unlocks/
-.cache/liquidations/
-.cache/strategy-notifications/
-.cache/market-monitor/
+market-service/target/
+market-service/bin/
+node_modules/
+runtime/

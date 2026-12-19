@@ -17,7 +17,7 @@ on:
   push:
     branches: [master]
     paths:
-      - 'docs/playground/**'
+      - 'apps/trading/**'
       - 'rust/ccxt-common/**'
       - 'rust/ccxt-base/**'
       - 'rust/ccxt-pro/**'
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           sparse-checkout: |
-            docs/playground
+            apps/trading
             rust/ccxt-common
             rust/ccxt-base
             rust/ccxt-pro
@@ -75,7 +75,7 @@ jobs:
       - name: Build & push image
         uses: docker/build-push-action@v7
         with:
-          context: docs/playground
+          context: apps/trading
           build-contexts: rust_sdk=./rust
           platforms: linux/amd64
           push: true
@@ -95,7 +95,7 @@ jobs:
       - name: Build & push egress proxy image
         uses: docker/build-push-action@v7
         with:
-          context: docs/playground/proxy
+          context: apps/trading/proxy
           platforms: linux/amd64
           push: true
           tags: |

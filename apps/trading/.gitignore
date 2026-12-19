@@ -1,0 +1,34 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+.next-dev/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# env
+.env.local
+.env*.local
+
+# language runtimes — entirely provisioned by scripts/setup-runtimes.sh
+runtime/
+
+# precompiled Rust market service
+backend/bin/
+backend/target/
+.env
+.cache/
+/data/
+/config/
+/logs/
+/backups/
+**/*.sqlite*
+**/binance-account.json
+**/*.binance-account.json
+**/dingtalk.json
+
+# misc
+.DS_Store
+*.log

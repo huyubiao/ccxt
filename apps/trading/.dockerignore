@@ -1,0 +1,32 @@
+# rebuilt inside the image
+**/node_modules
+frontend/.next
+frontend/.next-dev
+frontend/runtime
+frontend/*.tsbuildinfo
+frontend/next-env.d.ts
+.cache
+data
+config
+logs
+backups
+**/*.sqlite*
+**/binance-account.json
+**/*.binance-account.json
+**/dingtalk.json
+**/.env*
+backend/target
+backend/bin
+
+# secrets must never be baked into the image — passed at runtime via env
+.env.local
+.env
+.env*.local
+
+# misc
+.git
+.gitignore
+*.log
+.DS_Store
+README.md
+.claude
