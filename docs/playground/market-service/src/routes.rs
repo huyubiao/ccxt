@@ -415,6 +415,7 @@ async fn monitor_status(State(state): State<Service>) -> Response {
 
 fn monitor_snapshot(store: &Store, warmup: &tokio::sync::watch::Receiver<CandleWarmup>) -> crate::store::Result<Value> {
     let mut status = store.status(now_ms())?;
+    status["scoreOnlyEntry"] = json!(true);
     status["candleWarmup"] = json!(*warmup.borrow());
     Ok(status)
 }
@@ -443,7 +444,7 @@ async fn monitor_rule(
     let Some((rule, revision)) = rule else {
         return error(
             StatusCode::BAD_REQUEST,
-            "请检查告警时间窗口、上涨幅度和观察期。首投至少为 5 USDT，最高投入金额不得低于首投金额。",
+            "请检查告警时间窗口、上涨幅度和观察期。基础补仓金额至少为 5 USDT，最高投入金额不得低于基础补仓金额。",
         );
     };
     if rule.enabled && !state.candle_warmup.borrow().ready

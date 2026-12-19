@@ -150,6 +150,10 @@ test("only a confirmed addition at this alert time supersedes an unknown submiss
   const html = renderAlertScore(row, [trade]);
   assertScoreMetric(html, "结果", "已补仓");
   assertScoreMetric(html, "核对前状态", row.continuation.error);
+  const scoredEntry = { ...order, kind: "entry" };
+  assertScoreMetric(renderAlertScore(row, [{ ...trade, orders: [scoredEntry] }]), "结果", "已补仓");
+  assertScoreMetric(renderAlertScore(row, [{ ...trade, orders: [{ ...scoredEntry, increaseTrigger: undefined }] }]),
+    "结果", "下单结果待核对");
   assertScoreMetric(renderAlertScore({ ...row, time: 222 }, [trade]), "结果", "下单结果待核对");
   assertScoreMetric(renderAlertScore(row, [{ ...trade, orders: [{ ...order, execution: null }] }]), "结果", "下单结果待核对");
 });
@@ -598,6 +602,22 @@ test("an addition contributes to entry price, fees and PnL on the original trade
   assert.equal(execution.entryPrice, 98);
   assert.equal(execution.entryFee?.toFixed(3), "0.147");
   assert.equal(execution.netPnl?.toFixed(3), "35.688");
+});
+
+test("a score-gated entry is displayed as a single addition without a first order", () => {
+  const trade = {
+    id: "scored", roundId: "round", strategy: { name: "异动上涨监控策略" }, mode: "demo", side: "long",
+    status: "open", amount: 1, notional: 100, orders: [
+      { kind: "entry", status: "filled", execution: { filled: 1, quote: 100 },
+        increaseTrigger: { score: 85, minimumScore: 60, alertLevel: 1, alertTime: 1000 } },
+    ],
+  };
+  const html = renderToStaticMarkup(createElement(TradeDetails, { trade, alerts: [], execution: tradeExecution(trade) }));
+  assert.match(html, /第 1 次补仓.*长线走势评分 85 分（门槛 60 分）/);
+  assert.doesNotMatch(html, /首单/);
+  const skipped = describeTradingError("首报告警已超过开仓时限，已跳过补仓。");
+  assert.equal(skipped.message, "已超过补仓提交时限");
+  assert.equal(skipped.skipped, true);
 });
 
 test("trade details display separate entry profits, the addition trigger and shared exit allocation", () => {

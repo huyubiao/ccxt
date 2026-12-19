@@ -273,10 +273,11 @@ pub(crate) struct SpikeRound {
     pub trailing: SpikeTrailing,
     pub trend_drawdown_percent: f64,
     pub first_entry: FirstEntryValidity,
+    pub trigger: ScoredIncreaseTrigger,
 }
 
-pub(crate) const FIRST_ENTRY_EXPIRED: &str = "首报告警已超过开仓时限，已跳过首单。";
-pub(crate) const FIRST_ENTRY_INVALIDATED: &str = "本轮告警已结束或行情连接已中断，已跳过首单。";
+pub(crate) const FIRST_ENTRY_EXPIRED: &str = "首报告警已超过开仓时限，已跳过补仓。";
+pub(crate) const FIRST_ENTRY_INVALIDATED: &str = "本轮告警已结束或行情连接已中断，已跳过补仓。";
 const ENTRY_BLOCKED: &str = "EntryBlocked";
 
 #[derive(Clone)]
@@ -311,6 +312,12 @@ pub(crate) struct PreparedEntry<'a> {
     unified: String,
     market: Value,
     risk: EntryRiskSnapshot,
+}
+
+impl PreparedEntry<'_> {
+    pub(crate) fn scored_terms(&self, target: f64, round_cap: f64) -> (f64, f64) {
+        (self.risk.mark * 1.01, target.min(round_cap).min(self.access.account.settings.max_notional))
+    }
 }
 
 struct EntryRiskSnapshot {
@@ -943,6 +950,7 @@ impl Trader {
         pending.limit_price = limit;
         pending.client_order_id = Some(client_id.clone());
         pending.spike_exit = intent.spike_exit;
+        pending.increase_trigger = round.as_ref().map(|round| round.trigger);
         trade.opened_at = pending.time;
         trade.deadline = intent.hold_deadline_from(pending.time);
         trade.orders.push(pending);
@@ -962,7 +970,7 @@ impl Trader {
             limit,
             spike_order_params(&client_id, intent.side),
             reserved,
-            opening_check.map(EntryCheck::First),
+            opening_check,
         )
         .await;
         let entry = match entry {
@@ -980,6 +988,7 @@ impl Trader {
                 trade.closed_at = Some(now_ms());
                 trade.orders[0] = failed_order("entry", intent.side.entry(), amount, None, &error);
                 trade.orders[0].limit_price = limit;
+                trade.orders[0].increase_trigger = round.as_ref().map(|round| round.trigger);
                 self.save(&trade)?;
                 return Err(trade.error.clone().unwrap_or_default());
             }
@@ -988,6 +997,7 @@ impl Trader {
         entry_record.limit_price = limit;
         entry_record.client_order_id = Some(client_id);
         entry_record.spike_exit = intent.spike_exit;
+        entry_record.increase_trigger = round.as_ref().map(|round| round.trigger);
         if limit.is_some() && ioc_unfilled(&entry["info"]) {
             entry_record.status = "canceled".into();
             trade.orders[0] = entry_record;
@@ -1609,9 +1619,9 @@ async fn place_market(
 // An empty ticker alone does not establish that trading is suspended.
 fn missing_entry_price(market: &Value) -> &'static str {
     if market["info"]["status"] == "PENDING_TRADING" {
-        "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。"
+        "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过补仓。"
     } else {
-        "未取得有效的最新成交价，已跳过首单。"
+        "未取得有效的最新成交价，已跳过补仓。"
     }
 }
 
@@ -1637,7 +1647,7 @@ impl FirstEntryCheck<'_> {
                     missing_entry_price(&market)
                 })?;
             if last <= self.plan.stop {
-                return Err("最新成交价已回到原始参考价或以下，跳过首单。".into());
+                return Err("最新成交价已回到原始参考价或以下，跳过补仓。".into());
             }
             Ok::<_, String>(())
         };
@@ -1649,17 +1659,9 @@ impl FirstEntryCheck<'_> {
     }
 }
 
-enum EntryCheck<'a> {
-    First(FirstEntryCheck<'a>),
-    Increase {
-        trigger: i64,
-        guard: &'a (dyn Fn(EntryStage) -> TradeResult<()> + Sync),
-    },
-}
-
 async fn submit_entry_order(
     trace: SpikeTrace<'_>, core: &mut TradingClient, symbol: &str, side: &str,
-    amount: f64, limit: Option<f64>, params: Value, reserved: bool, opening: Option<EntryCheck<'_>>,
+    amount: f64, limit: Option<f64>, params: Value, reserved: bool, opening: Option<FirstEntryCheck<'_>>,
 ) -> Result<Value, ccxt_pro::ExchangeError> {
     let stage = trace.stage_with_details("binance_create_order", json!({
         "mode":core.mode,"endpoint":"POST /fapi/v1/order","unifiedSymbol":symbol,
@@ -1675,18 +1677,7 @@ async fn submit_entry_order(
                     core.throttle(&[cost]).await;
                     reserved = true;
                 }
-                let remaining = match opening {
-                    EntryCheck::First(check) => check.recv_window(core, symbol).await?,
-                    EntryCheck::Increase { trigger, guard } => {
-                        guard(EntryStage::Submitting)
-                            .map_err(|reason| ccxt_pro::ExchangeError::new(ENTRY_BLOCKED, &reason))?;
-                        let remaining = trigger + SPIKE_DEADLINE_MS - now_ms();
-                        if remaining <= 0 {
-                            return Err(ccxt_pro::ExchangeError::new(ENTRY_BLOCKED, "补仓已超过时限。"));
-                        }
-                        remaining.min(SPIKE_DEADLINE_MS)
-                    }
-                };
+                let remaining = opening.recv_window(core, symbol).await?;
                 params["recvWindow"] = json!(remaining);
                 params["timestamp"] = core.nonce().to_json();
             }
@@ -2039,9 +2030,9 @@ mod tests {
     #[test]
     fn missing_price_only_reports_a_pending_contract_when_the_market_says_so() {
         assert_eq!(missing_entry_price(&json!({"info":{"status":"PENDING_TRADING"}})),
-            "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过首单。");
+            "合约列表显示该合约尚未开放交易，未取得最新成交价，已跳过补仓。");
         for market in [json!({"info":{"status":"TRADING"}}), Value::Null] {
-            assert_eq!(missing_entry_price(&market), "未取得有效的最新成交价，已跳过首单。");
+            assert_eq!(missing_entry_price(&market), "未取得有效的最新成交价，已跳过补仓。");
         }
     }
 
@@ -2062,8 +2053,8 @@ mod tests {
         for (age, mark, last, expected) in [
             (SPIKE_DEADLINE_MS, 105.0, 105.0, Some(FIRST_ENTRY_EXPIRED)),
             (3_000, 100.0, 105.0, Some("标记价已跌到本批初始止损价，跳过下单。")),
-            (3_000, 105.0, 0.0, Some("未取得有效的最新成交价，已跳过首单。")),
-            (3_000, 105.0, 99.0, Some("最新成交价已回到原始参考价或以下，跳过首单。")),
+            (3_000, 105.0, 0.0, Some("未取得有效的最新成交价，已跳过补仓。")),
+            (3_000, 105.0, 99.0, Some("最新成交价已回到原始参考价或以下，跳过补仓。")),
             (3_000, 105.0, 105.0, None),
         ] {
             client.core.last_request_url = ExchangeValue::Null;
@@ -2080,7 +2071,7 @@ mod tests {
                 guard: &|_| Ok(()),
             };
             let result = submit_entry_order(SpikeTrace::new(contract, trigger), &mut client,
-                symbol, "buy", 0.1, Some(106.05), spike_order_params("pg-fixture", Side::Long), false, Some(EntryCheck::First(opening))).await;
+                symbol, "buy", 0.1, Some(106.05), spike_order_params("pg-fixture", Side::Long), false, Some(opening)).await;
             let url = client.core.last_request_url.as_str().unwrap_or_default();
             if let Some(reason) = expected {
                 assert_eq!(readable(&result.unwrap_err()), reason);

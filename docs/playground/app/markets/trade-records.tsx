@@ -142,7 +142,7 @@ function OrderDetails({ trade, alerts }: { trade: Trade; alerts: readonly AlertH
   let additions = 0;
   const groups = new Map(entries.map((batch) => {
     const order = trade.orders[batch.index];
-    const label = order.kind === "add-entry" ? `第 ${++additions} 次补仓` : "首单";
+    const label = order.kind === "add-entry" || order.increaseTrigger ? `第 ${++additions} 次补仓` : "首单";
     return [batch.index, { ...batch, order, label, exits: [] as TradeOrder[] }] as const;
   }));
   const legacyTrigger = additions === 1 ? savedIncreaseTrigger(trade, alerts) : undefined;
@@ -182,7 +182,7 @@ function OrderDetails({ trade, alerts }: { trade: Trade; alerts: readonly AlertH
               </strong>
             </div>
           </div>
-          {order.kind === "add-entry" && <p>{trigger
+          {(order.kind === "add-entry" || order.increaseTrigger) && <p>{trigger
             ? `长线走势评分 ${trigger.score} 分（门槛 ${trigger.minimumScore} 分） · 首报 ${trigger.alertLevel} 级 · ${formatTime.format(trigger.alertTime)}`
             : "历史记录缺少补仓触发评分"}</p>}
           <dl className={styles.tradeDetailGrid}>
@@ -276,7 +276,7 @@ export function TradeDetails({ trade, execution, alerts = [] }: {
           {trade.spikeTrend.highestClose != null && <>最高收盘标记价 {formatOrderNumber(trade.spikeTrend.highestClose)} ×
             （1 − {formatOrderNumber(trade.spikeTrend.drawdownPercent)}%）= {formatOrderNumber(trade.spikeTrend.highestClose * (1 - trade.spikeTrend.drawdownPercent / 100))}，按价格步长向下取整。</>}
         </p>
-        <p>首单和补仓分别记录，同一次上移可能出现在两处。展开调整次数可查看每次挂单的北京时间和止损价。</p>
+        <p>各批次分别记录止损调整。展开调整次数可查看每次挂单的北京时间和止损价。</p>
       </div>}
       {trade.orders.length > 0 && <OrderDetails trade={trade} alerts={alerts} />}
       <dl className={`${styles.tradeDetailGrid} ${styles.tradeOverview}`}>
